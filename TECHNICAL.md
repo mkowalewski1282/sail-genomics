@@ -200,6 +200,14 @@ described from Sail's documented behaviour and were not measured here.
   footers and plans the operation's template - a cost Ballista pays once, on the scheduler.
 - **The result reaches the client through Spark Connect only.** A query contains a Python
   function built by the PySpark client, so there is no Rust client for it.
+- **No backpressure in the stream.** Sail 0.7.3 takes the output of a map function as fast as
+  the tasks produce it, whether or not the Spark Connect client has received it: the server holds
+  every row produced and not yet delivered. Spark Connect delivered about 2.5 M rows/s to a
+  Python client (P = 4), while the tasks produce tens of millions of rows per second, so in mode
+  `rows` the server's memory grows with the size of the result - by 180-800 MB/s at P = 1-8 on
+  overlap of ex-anno with ex-rna (307 M rows), also with a plain map function without this module
+  (probe of 2026-12-03). Results of that size do not fit in a few GB; result mode A is not
+  affected (one row per task).
 - `spark.sql.execution.arrow.useLargeVarTypes` must stay `false` (`build_query` sets it).
 
 ## Differences from ballista-genomics
