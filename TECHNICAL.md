@@ -71,9 +71,16 @@ that is pushed (`native/src/feed.rs`):
 The futures run with `RUNTIME.block_on` on the calling thread: the kernel computes on the Sail
 task's thread, as a Ballista task computes in its executor's slot. Sail's task threads have no
 tokio context of their own, so `block_on` is allowed there. The runtime's single worker thread
-runs only what DataFusion spawns (none of these plans does); its blocking pool does the file reads
-of the index build. The P tasks compute at the same time (a test times the `feed` calls of four
-tasks on four threads and finds them overlapping).
+runs only what DataFusion spawns: the probe plans spawn nothing; the `SortExec` of merge's final
+task may sort its runs there (it buffers them in spawned tasks; there is one final task). Its
+blocking pool does the file reads of the index build. The P tasks compute at the same time (a
+test times the `feed` calls of four tasks on four threads and finds them overlapping).
+
+A `feed` returns every result batch the kernel produced from its input batch before the task
+yields them to Sail, so a task holds the result of one input batch (65,536 probe rows) at a time:
+with a large fan-out (overlap of ex-rna with ex-anno has about 31 result rows per probe row) that
+is tens of MB per task in mode `rows`; in mode A the batches are counted and dropped inside the
+plan.
 
 ### Planning a task on Sail's schema
 
@@ -133,7 +140,7 @@ the kernels' `merge_schema` (non-nullable, the same arrays; a null is an error).
 | `result` | A task returns | The client |
 |---|---|---|
 | `rows` | the result batches, columns renamed to the normalized schema (`normalized_columns`) | `toArrow()`, or `stream_tables(df)`: Arrow tables while the tasks compute |
-| `count`, `checksum` (mode A) | one row `{rows, checksum}` (the kernels' `ResultSinkExec`) | `mode_a_totals`: rows added up, checksums added modulo 2^64 |
+| `count`, `checksum` (mode A) | one row `{rows, checksum}` (the kernels' `ResultSinkExec`); merge: one row, from its final task | `mode_a_totals`: rows added up, checksums added modulo 2^64 |
 
 Spark has no unsigned type: the u64 checksum travels bit for bit as an `Int64` and is read back as
 u64 by the client; in mode `count` it is 0. The module's batch size is 65,536 rows (as
@@ -143,23 +150,26 @@ a median of at least 8,192 rows.
 ## Copy audit
 
 Where the data of a query is copied, from the files to the client. "No copy" means the same
-buffers are handed on.
+buffers are handed on. "Verified" marks what this repository checks; the steps inside Sail are
+described from Sail's documented behaviour and were not measured here.
 
-| Step | Copy | Why |
-|---|---|---|
-| Parquet files → Sail batches | decoding | reading the files |
-| Sail batches → the task function (Python) | Sail converts view strings (`Utf8View`) to `string` - a copy of the chromosome column; otherwise no copy | Sail converts view types before map functions; this cannot be avoided without changing Sail |
-| task function → module (`PyArrowType<RecordBatch>`) | no copy | Arrow C Data Interface import (the first buffer addresses are the same on both sides) |
-| module → kernel (`FeedExec`) | no copy | the batch moves through the channel |
-| schema check, relabelling of merge's final input | no copy | fields compared; a new schema over the same arrays |
-| index build | a copy of the indexed input into the index (COITrees and the indexed batch) | inherent: once per query, in the first task |
-| kernel → result batches | new arrays | the result columns are new data (rows taken from both inputs) |
-| renaming to the normalized schema | no copy | a new schema over the same arrays (`RenamedColumns`) |
-| merge: partial results, `coalesce(1)` | partial results are new data; `coalesce(1)` passes batches within the process | inherent |
-| merge: sort in the final task | a copy of the partial results | inherent to the algorithm (the seams are found in sorted order) |
-| module → task function → Sail | no copy | Arrow C Data Interface export; the result types are exactly the declared schema, so Sail does not cast |
-| Sail → client | serialization | Spark Connect sends Arrow IPC over gRPC |
-| mode A | one row per task | the result stays in the tasks |
+| Step | Copy | Why | Verified |
+|---|---|---|---|
+| Parquet files → Sail batches | decoding | reading the files | - |
+| Sail batches → the task function (Python) | Sail converts view strings (`Utf8View`) to `string` - a copy of the chromosome column; the other columns are handed to Python through Arrow's C interface | Sail converts view types before map functions (pysail's own tests); this cannot be avoided without changing Sail | not measured here |
+| task function → module (`PyArrowType<RecordBatch>`) | no copy | Arrow C Data Interface import | yes: the first buffer addresses are the same in pyarrow and in the module |
+| module → kernel (`FeedExec`) | no copy | the batch moves through the channel | by construction |
+| schema check, relabelling of merge's final input | no copy | fields compared; a new schema over the same arrays | by construction |
+| index build | a copy of the indexed input into the index (COITrees and the indexed batch) | inherent: once per query, in the first task | - |
+| inside the kernels | as in ballista-genomics (its TECHNICAL.md, copy audit, the `kernels/` rows): e.g. overlap evaluates the interval bounds and hashes the keys of every probe batch, nearest copies the probe starts and ends per batch, mode `checksum` computes per-row codes | the same kernels | - |
+| kernel → result batches | new arrays for the columns of the result, except coverage, which returns the probe columns as they are with a new coverage column | the result columns are new data (rows taken from both inputs) | - |
+| renaming to the normalized schema | no copy | a new schema over the same arrays (`RenamedColumns`) | by construction |
+| merge: phase 1 | the kernel collects and sorts each chromosome of the task's part; its partial results are new data | inherent to the kernel | - |
+| merge: `coalesce(1)` | the partial results move from the P tasks to the final task: a stage boundary of Sail, whose transfer mechanism is not examined here | inherent to the two phases | not measured here |
+| merge: sort in the final task | a copy of the partial results | inherent to the algorithm (the seams are found in sorted order) | - |
+| module → task function → Sail | no copy into Python; the result types are exactly the declared schema, so Sail has nothing to cast (it casts only a mismatching type) | Arrow C Data Interface export | the types: yes (tests compare the output schema with the DDL); Sail's import: not measured here |
+| Sail tasks → driver → client | serialization | Sail moves the results to the driver, Spark Connect sends them as Arrow IPC over gRPC | - |
+| mode A | one row per task | the result stays in the tasks | - |
 
 ## Limitations
 
@@ -172,7 +182,10 @@ buffers are handed on.
   kernels, but it is not connected or tested here) - this needs separate work.
 - **Parts of the input.** Sail splits the probe input into groups of whole files by bytes: the
   parts are equal only when P divides the number of (equally sized) files; small files are read
-  by fewer tasks than P.
+  by fewer tasks than P. On the nine databio-8p datasets (8 equal files each) Sail made P equal
+  parts at P = 1, 2, 4, 8, except the two smallest: fBrain-DS14718 (dataset 1, 1.7 MB) is read
+  by 2 tasks at P = 4 and 8, exons (dataset 2, 3.8 MB) by 4 tasks at P = 8 (probe of
+  2026-12-03, Sail 0.7.3).
 - **Merge sorts in the final task** (Sail drops the sort before it): a full sort of the partial
   results instead of the k-way merge of sorted parts Ballista does.
 - **Planning in every task.** Every task creates a bio session, lists the indexed input, reads its
@@ -180,6 +193,21 @@ buffers are handed on.
 - **The result reaches the client through Spark Connect only.** A query contains a Python
   function built by the PySpark client, so there is no Rust client for it.
 - `spark.sql.execution.arrow.useLargeVarTypes` must stay `false` (`build_query` sets it).
+
+## Differences from ballista-genomics
+
+Both engines run the same kernels from the same commit; what differs around them:
+
+| | sail-genomics | ballista-genomics |
+|---|---|---|
+| batch size of the kernels | 65,536 rows: Sail's batches (`SAIL_EXECUTION__BATCH_SIZE`), the module's session (results, the read of the indexed input) | DataFusion's default, 8,192 rows |
+| chromosome strings | `Utf8` (Sail converts view types before map functions) | `Utf8View` (DataFusion's default) |
+| parts of the probe input | Sail's split of whole files by bytes (see "Limitations") | P equal row ranges |
+| P = 1 | one task | two partitions on one executor (the binaries need at least two) |
+| index | built in memory by the first task of the query | built once into a file and mapped by every executor (index mode `shared`) |
+| merge, phase 2 | a full sort of the partial results in the final task | a k-way merge of the sorted parts (`SortPreservingMergeExec`) |
+| index build time | not reported (no log subscriber in the Sail process) | `index_build_ms` in the executor log |
+| planning | in every task | once, on the scheduler |
 
 ## Build
 

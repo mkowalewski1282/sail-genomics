@@ -43,6 +43,10 @@ jobs:
           enable-cache: true
           cache-python: true
 
+      # native/Cargo.lock matches native/Cargo.toml (the build itself goes through maturin).
+      - name: Rust lock file
+        run: cargo metadata --locked --format-version 1 --manifest-path native/Cargo.toml > /dev/null
+
       # Builds the native module (maturin, release) into the environment.
       - name: Python environment
         run: uv sync --locked

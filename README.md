@@ -27,7 +27,7 @@ client (PySpark Connect)                      Sail server (one process, P task t
                                                 │    from its files; the others wait)
                                                 └─ IndexedProbeExec over the task's batches
                                                     → result batches / one row of result mode A
-  receives: mode A - P rows {rows, checksum}; rows - Arrow tables over Spark Connect
+  receives: mode A - one row {rows, checksum} per task; rows - Arrow tables over Spark Connect
 ```
 
 There is no grouping or exchange by chromosome: Sail splits the probe input (whole files) into P
@@ -156,8 +156,9 @@ uv run pytest
 ```
 
 The tests start local Sail servers with 1, 2 and 4 parallel tasks and compare every operation in
-every result mode with the polars-bio library called directly (the oracle, `tests/generic_oracle.py`),
-including the edge cases (a chromosome on one side only, an empty side, touching intervals,
+every result mode with the polars-bio library called directly (the oracle, `tests/generic_oracle.py`):
+on a small fixture Sail reads as one task, and on inputs it reads as four tasks
+(`tests/test_split_oracle.py`, the seams of merge), including the edge cases (a chromosome on one side only, an empty side, touching intervals,
 intervals meeting at the seams of merge). They also check the properties of the execution: one
 index build per query, P tasks computing at the same time, no grouping by chromosome in the plan,
 the errors that reach the client, and a data path without the polars-bio library or polars.

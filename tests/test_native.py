@@ -10,10 +10,17 @@ from sail_genomics import _native, query
 
 
 def test_build_info_is_release_avx_and_pinned():
+    """The installed module is a release build with the AVX COITree, built from the rev of
+    genomics-interval-kernels pinned in native/Cargo.toml."""
+    import re
+    from pathlib import Path
+
+    manifest = (Path(__file__).resolve().parent.parent / "native" / "Cargo.toml").read_text()
+    rev = re.search(r'genomics-interval-kernels = \{[^}]*rev = "([0-9a-f]{40})"', manifest).group(1)
     info = _native.build_info()
     assert info["release"] is True
     assert info["coitree_variant"] == "avx"
-    assert info["kernels_source"].startswith("git:"), info["kernels_source"]
+    assert info["kernels_source"] == f"git:{rev}", info["kernels_source"]
 
 
 def test_output_schema_of_mode_a_is_two_longs(parquet_dirs):

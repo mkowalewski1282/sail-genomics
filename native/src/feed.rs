@@ -15,9 +15,10 @@
 //!
 //! The futures run on the calling thread through `RUNTIME.block_on`: the kernel computes on the
 //! task's thread, as a Ballista task computes on its executor's slot. The runtime's single
-//! worker thread only runs what DataFusion spawns (none of the plans here does), its blocking
-//! pool the file reads of the index build. Sail's task threads have no tokio context of their
-//! own, so `block_on` is allowed there; inside one (never seen) a plain executor is used.
+//! worker thread only runs what DataFusion spawns - the probe plans spawn nothing; the sort of
+//! merge's final task may sort its runs there (`SortExec` buffers them in spawned tasks) - and its
+//! blocking pool the file reads of the index build. Sail's task threads have no tokio context of
+//! their own, so `block_on` is allowed there; inside one (never seen) a plain executor is used.
 
 use std::fmt;
 use std::pin::Pin;
