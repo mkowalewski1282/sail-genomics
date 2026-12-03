@@ -1,0 +1,71 @@
+"""The native module itself: what the build is, and the request and result conventions of the
+client side (no Sail server)."""
+
+from __future__ import annotations
+
+import pyarrow as pa
+import pytest
+
+from sail_genomics import _native, query
+
+
+def test_build_info_is_release_avx_and_pinned():
+    info = _native.build_info()
+    assert info["release"] is True
+    assert info["coitree_variant"] == "avx"
+    assert info["kernels_source"].startswith("git:"), info["kernels_source"]
+
+
+def test_output_schema_of_mode_a_is_two_longs(parquet_dirs):
+    a, b = parquet_dirs
+    schema = _native.output_schema(query.request("overlap", a, b, result="count"))
+    assert query.ddl(schema) == "rows long, checksum long"
+
+
+def test_output_schema_of_overlap_rows_is_normalized(parquet_dirs):
+    a, b = parquet_dirs
+    schema = _native.output_schema(query.request("overlap", a, b))
+    assert schema.names == ["chrom_1", "start_1", "end_1", "chrom_2", "start_2", "end_2"]
+    assert query.ddl(schema) == (
+        "chrom_1 string, start_1 int, end_1 int, chrom_2 string, start_2 int, end_2 int"
+    )
+
+
+def test_overlap_side_follows_the_footers(parquet_dirs):
+    a, b = parquet_dirs  # A has 12 rows, B 7
+    assert _native.overlap_indexes_df1(str(a), str(b), "smaller") is False
+    assert _native.overlap_indexes_df1(str(b), str(a), "smaller") is True
+    assert _native.overlap_indexes_df1(str(b), str(a), "right") is False
+
+
+def test_operations_not_implemented_yet_are_rejected(parquet_dirs):
+    a, b = parquet_dirs
+    schema = pa.schema([("contig", pa.string()), ("pos_start", pa.int32()), ("pos_end", pa.int32())])
+    with pytest.raises(NotImplementedError, match="nearest"):
+        _native.Probe(query.request("nearest", a, b), schema)
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"op": "join"}, "unknown operation"),
+        ({"op": "overlap", "right": None}, "overlap requires two tables"),
+        ({"op": "overlap", "result": "all"}, "result must be one of"),
+        ({"op": "overlap", "overlap_side": "left"}, "overlap_side must be one of"),
+    ],
+)
+def test_request_rejects_bad_arguments(kwargs, message):
+    args = {"left": "a", "right": "b", **kwargs}
+    op = args.pop("op")
+    with pytest.raises(ValueError, match=message):
+        query.request(op, args.pop("left"), args.pop("right"), **args)
+
+
+def test_request_ids_differ_between_queries():
+    assert query.request("merge", "a")["query_id"] != query.request("merge", "a")["query_id"]
+
+
+def test_mode_a_totals_read_the_checksum_back_as_u64():
+    big = (1 << 64) - 5  # carried as -5
+    table = pa.table({"rows": [3, 0, 4], "checksum": [big - (1 << 64), 0, 7]})
+    assert query.mode_a_totals(table) == (7, (big + 7) % (1 << 64))

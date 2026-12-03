@@ -1,0 +1,28 @@
+"""The function of a task: runs inside Sail's server process, called by `mapInArrow`.
+
+It pushes the task's batches through the native module (`sail_genomics._native.Probe`) and
+yields the batches the module returns. Only the native module is imported here: neither the
+polars-bio library nor polars is on the data path."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+import pyarrow as pa
+
+
+def probe_partition(batches: Iterator[pa.RecordBatch], request: dict) -> Iterator[pa.RecordBatch]:
+    """One task of a query: every batch of the task through the module, then the end of the input.
+
+    A task that receives no batches still returns its result (in result mode A the row
+    `{rows: 0, checksum: 0}`); the module then takes the probe schema from the table's files."""
+    from sail_genomics import _native
+
+    probe = None
+    for batch in batches:
+        if probe is None:
+            probe = _native.Probe(request, batch.schema)
+        yield from probe.feed(batch)
+    if probe is None:
+        probe = _native.Probe(request, None)
+    yield from probe.finish()

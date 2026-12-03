@@ -7,7 +7,6 @@ renaming of polars-bio columns to this schema."""
 from __future__ import annotations
 
 import pyarrow as pa
-import polars as pl
 
 OPS = ("overlap", "nearest", "coverage", "merge", "subtract")
 UNARY_OPS = frozenset({"merge"})
@@ -53,8 +52,12 @@ def _names(op: str, cols: tuple[str, str, str]) -> dict[str, str]:
     return names
 
 
-def rename_polars_bio(op: str, df: pl.DataFrame, pb_cols: tuple[str, str, str]) -> pl.DataFrame:
-    """A polars-bio result -> the columns of the normalised schema, in OUTPUT_COLUMNS order."""
+def rename_polars_bio(op: str, df, pb_cols: tuple[str, str, str]):
+    """A polars-bio result (a polars DataFrame) -> the columns of the normalised schema, in
+    OUTPUT_COLUMNS order. polars is imported here, not with the module: the module is also
+    imported where polars must not be (the data path of the native module)."""
+    import polars as pl
+
     names = _names(op, pb_cols)
     missing = [src for src in names if src not in df.columns]
     if missing:

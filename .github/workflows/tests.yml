@@ -17,9 +17,24 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # The native module (native/) is built in release mode with DataFusion: a cold build takes
+    # most of this; the cache of native/target shortens later runs.
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
+
+      # Rust from rust-toolchain.toml (before the cache: the cache key includes the rustc version).
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          cache-on-failure: true
 
       # uv 0.12.22 exactly (pyproject.toml accepts any 0.12.x from 0.12.22 on).
       - uses: astral-sh/setup-uv@v10.2.0
@@ -28,6 +43,7 @@ jobs:
           enable-cache: true
           cache-python: true
 
+      # Builds the native module (maturin, release) into the environment.
       - name: Python environment
         run: uv sync --locked
 

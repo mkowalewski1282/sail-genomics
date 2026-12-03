@@ -1,0 +1,114 @@
+"""Queries on the shared interval kernels: `mapInArrow` over the probe input.
+
+The client builds the query; Sail runs it:
+
+    spark.read.parquet(probe input).select(interval columns)   # Sail splits the files into P parts
+        .mapInArrow(task function, result schema)               # one task per part
+
+Every task pushes its batches through the native module (`sail_genomics.udf`), which runs the
+kernels of genomics-interval-kernels over them with the index of the query built once in the
+server process. There is no grouping or exchange by chromosome: a task computes its part of the
+probe input against the whole index.
+
+The probe input is the input that is not indexed: for overlap the larger one by the Parquet
+footers (`overlap_side="smaller"`, the default) or df1 (`overlap_side="right"`, df2 indexed as
+in polars-bio); for nearest, coverage and subtract df1 (df2 is indexed). The result columns are
+those of the normalized schema (`sail_genomics.schema.OUTPUT_COLUMNS`); `_1` is always df1.
+
+Result modes (`result`): `rows` - the result rows; `count` and `checksum` (result mode A) - one
+row `{rows, checksum}` per task, the result stays in the tasks (`mode_a_totals` adds them up).
+
+Every query gets a fresh 128-bit identifier (`query_id`), the key of its index in the server
+process."""
+
+from __future__ import annotations
+
+import os
+import secrets
+
+import pyarrow as pa
+
+from sail_genomics.schema import DEFAULT_INPUT_COLUMNS, OUTPUT_COLUMNS, UNARY_OPS
+
+#: Result modes of `build_query`.
+RESULTS = ("rows", "count", "checksum")
+#: Indexed side of overlap.
+OVERLAP_SIDES = ("smaller", "right")
+
+#: Spark option of the string type in the batches of `mapInArrow`: `false` gives `string`
+#: (Arrow `Utf8`), the type the module plans the kernels on.
+LARGE_VAR_TYPES = "spark.sql.execution.arrow.useLargeVarTypes"
+
+_MASK = (1 << 64) - 1
+_DDL_TYPES = {pa.string(): "string", pa.int32(): "int", pa.int64(): "long"}
+
+
+def ddl(schema: pa.Schema) -> str:
+    """A Spark DDL schema for the Arrow schema of the task results."""
+    try:
+        return ", ".join(f"{field.name} {_DDL_TYPES[field.type]}" for field in schema)
+    except KeyError as e:
+        raise TypeError(f"no Spark type for the result column type {e.args[0]}") from None
+
+
+def request(op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS, *,
+            result: str = "rows", overlap_side: str = "smaller") -> dict:
+    """The request of a query (native/src/request.rs), checked."""
+    if op not in OUTPUT_COLUMNS:
+        raise ValueError(f"unknown operation {op!r}")
+    if (op in UNARY_OPS) != (right is None):
+        raise ValueError(f"{op} requires {'one table' if op in UNARY_OPS else 'two tables'}")
+    if result not in RESULTS:
+        raise ValueError(f"result must be one of {RESULTS}, got {result!r}")
+    if overlap_side not in OVERLAP_SIDES:
+        raise ValueError(f"overlap_side must be one of {OVERLAP_SIDES}, got {overlap_side!r}")
+    req = {
+        "op": op,
+        "query_id": secrets.randbits(128),
+        "left": {"name": "df1", "path": os.fspath(left)},
+        "cols": list(cols),
+        "params": {},
+        "overlap_side": overlap_side,
+        "result": result,
+    }
+    if right is not None:
+        req["right"] = {"name": "df2", "path": os.fspath(right)}
+    return req
+
+
+def probe_path(req: dict) -> str:
+    """The input the tasks read (the other one is indexed)."""
+    from sail_genomics import _native
+
+    left = req["left"]["path"]
+    if req["op"] == "overlap" and _native.overlap_indexes_df1(left, req["right"]["path"], req["overlap_side"]):
+        return req["right"]["path"]
+    return left
+
+
+def build_query(spark, op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS, *,
+                result: str = "rows", overlap_side: str = "smaller"):
+    """A query (a lazy DataFrame) of an operation on Parquet inputs (a file or a directory of
+    files). Sets `spark.sql.execution.arrow.useLargeVarTypes=false` in the session."""
+    from sail_genomics import _native
+
+    req = request(op, left, right, cols, result=result, overlap_side=overlap_side)
+    schema = ddl(_native.output_schema(req))
+    spark.conf.set(LARGE_VAR_TYPES, "false")
+
+    def task(batches):
+        from sail_genomics.udf import probe_partition
+
+        yield from probe_partition(batches, req)
+
+    return spark.read.parquet(probe_path(req)).select(*cols).mapInArrow(task, schema)
+
+
+def mode_a_totals(table: pa.Table) -> tuple[int, int]:
+    """The rows and the checksum of a result mode A query: the tasks' rows added up, their
+    checksums (u64 carried as i64) added modulo 2^64."""
+    rows = sum(table.column("rows").to_pylist())
+    checksum = 0
+    for value in table.column("checksum").to_pylist():
+        checksum = (checksum + (value & _MASK)) & _MASK
+    return rows, checksum
