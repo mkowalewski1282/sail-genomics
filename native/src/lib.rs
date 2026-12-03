@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
@@ -32,7 +33,7 @@ use genomics_interval_kernels::datafusion_bio_function_ranges::BioSessionExt;
 use genomics_interval_kernels::indexed_probe::index_builds_in_process;
 use genomics_interval_kernels::plan::{IndexParams, ProbeSource, plan_operation, result_schema};
 use genomics_interval_kernels::result_sink::{RenamedColumns, ResultSinkExec, normalized_columns};
-use genomics_interval_kernels::session::{bio_session_config, read_view_types};
+use genomics_interval_kernels::session::{bio_session_config, read_view_types, register_source};
 use genomics_interval_kernels::types::{IndexMode, OverlapSide};
 use genomics_interval_kernels::{Cols, DistOp, TableRef};
 
@@ -71,11 +72,11 @@ fn check_var_types(schema: &Schema) -> PyResult<()> {
     Ok(())
 }
 
-/// The probe input of a task: a `FeedExec` with the schema of the batches Sail gives the task
-/// (the probe table's interval columns read from its files when the task got no batches).
+/// The probe input of a task: a `FeedExec` with the schema of the batches Sail gives the task.
 struct SailProbe {
-    session: Arc<SessionContext>,
-    schema: Option<SchemaRef>,
+    /// The probe table the client chose (`Request::probe`).
+    table: String,
+    schema: SchemaRef,
     sender: Mutex<Option<FeedSender>>,
 }
 
@@ -91,16 +92,16 @@ impl SailProbe {
 
 #[async_trait]
 impl ProbeSource for SailProbe {
-    async fn probe_plan(&self, table: &TableRef, cols: &Cols) -> Result<Arc<dyn ExecutionPlan>> {
-        let schema = match &self.schema {
-            Some(schema) => Arc::clone(schema),
-            None => {
-                let (c, s, e) = cols.as_refs();
-                let df = self.session.table(table.name.as_str()).await?.select_columns(&[c, s, e])?;
-                Arc::new(df.schema().as_arrow().clone())
-            }
-        };
-        let (exec, sender) = FeedExec::new(schema);
+    async fn probe_plan(&self, table: &TableRef, _cols: &Cols) -> Result<Arc<dyn ExecutionPlan>> {
+        // The kernels choose the probe side of overlap again from the same footers; a different
+        // choice means the files changed after the client chose.
+        if table.name != self.table {
+            return Err(DataFusionError::Execution(format!(
+                "the task planned {} as the probe input, the client reads {} - did the input files change?",
+                table.name, self.table
+            )));
+        }
+        let (exec, sender) = FeedExec::new(Arc::clone(&self.schema));
         if self.sender.lock().unwrap().replace(sender).is_some() {
             return Err(DataFusionError::Internal("the probe input was planned twice".into()));
         }
@@ -154,10 +155,29 @@ struct Task {
     probe_schema: SchemaRef,
 }
 
+/// The schema of a task's batches when the task got none: the probe table's interval columns
+/// as its files give them (with view types off, as Sail sends them).
+async fn file_probe_schema(table: &TableRef, cols: &Cols) -> Result<SchemaRef> {
+    let session = task_session();
+    register_source(&session, table).await?;
+    let (c, s, e) = cols.as_refs();
+    let df = session.table(table.name.as_str()).await?.select_columns(&[c, s, e])?;
+    Ok(Arc::new(df.schema().as_arrow().clone()))
+}
+
 impl Task {
     async fn plan(request: Request, schema: Option<SchemaRef>) -> Result<Self> {
+        let schema = match schema {
+            Some(schema) => schema,
+            None => file_probe_schema(&request.probe, &request.cols).await?,
+        };
+        // The probe table is registered as an empty table of exactly Sail's schema, so the
+        // kernels plan the operation (templates, result schema) on the batches the task gets;
+        // `register_source` then reads only the indexed table from its files.
         let session = task_session();
-        let probe = SailProbe { session: Arc::clone(&session), schema, sender: Mutex::new(None) };
+        let stand_in = MemTable::try_new(Arc::clone(&schema), vec![vec![]])?;
+        session.register_table(request.probe.name.as_str(), Arc::new(stand_in))?;
+        let probe = SailProbe { table: request.probe.name.clone(), schema, sender: Mutex::new(None) };
         let index = IndexParams {
             query_id: request.query_id,
             index_mode: IndexMode::Local,
@@ -223,7 +243,7 @@ impl Probe {
             let mut guard = self.task.lock().unwrap();
             let task = guard.as_mut().ok_or_else(|| DataFusionError::Internal("feed after finish".into()))?;
             if batch.schema().fields() != task.probe_schema.fields() {
-                return Err(DataFusionError::Internal(format!(
+                return Err(DataFusionError::Execution(format!(
                     "a batch of schema {:?} in a task planned for {:?}",
                     batch.schema(),
                     task.probe_schema

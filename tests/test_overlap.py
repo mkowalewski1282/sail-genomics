@@ -66,9 +66,11 @@ def test_index_built_once_per_query(sail_at, large_dirs):
     assert _native.index_builds() - before == 1
 
 
-def test_tasks_run_in_parallel(sail_at, large_dirs, tmp_path):
-    """P=4 and 8 files: exactly 4 tasks (the parts of the read), and the time spans of at least
-    two of them overlap."""
+def test_tasks_compute_in_parallel(sail_at, large_dirs, tmp_path):
+    """P=4 and 8 files: exactly 4 tasks (the parts of the read) on 4 threads, and the module
+    computes them at the same time: calls of `feed` from different threads overlap in time,
+    which they cannot if the module held the GIL while computing. The first `feed` of a task is
+    left out (it includes the wait for the index)."""
     probe, indexed = large_dirs
     spark = sail_at(4)
     req = request("overlap", probe, indexed, result="count")
@@ -76,20 +78,33 @@ def test_tasks_run_in_parallel(sail_at, large_dirs, tmp_path):
     log = str(tmp_path / "tasks.jsonl")
 
     def timed_task(batches):
-        start = time.time()
-        rows = 0
-        for batch in probe_partition(batches, req):
-            rows += sum(batch.column("rows").to_pylist())
-            yield batch
+        probe_ = None
+        feeds = []
+        for batch in batches:
+            if probe_ is None:
+                probe_ = _native.Probe(req, batch.schema)
+            started = time.monotonic()
+            out = probe_.feed(batch)
+            feeds.append((started, time.monotonic()))
+            yield from out
+        if probe_ is None:
+            probe_ = _native.Probe(req, None)
+        yield from probe_.finish()
         with open(log, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"start": start, "end": time.time(), "thread": threading.get_ident(), "rows": rows}) + "\n")
+            f.write(json.dumps({"thread": threading.get_ident(), "feeds": feeds[1:]}) + "\n")
 
     spark.conf.set(LARGE_VAR_TYPES, "false")
     spark.read.parquet(str(probe)).select(*req["cols"]).mapInArrow(timed_task, "rows long, checksum long").collect()
     tasks = [json.loads(line) for line in Path(log).read_text().splitlines()]
     assert len(tasks) == 4
-    spans = sorted((t["start"], t["end"]) for t in tasks)
-    assert any(later_start < end for (_, end), (later_start, _) in zip(spans, spans[1:]))
+    assert len({t["thread"] for t in tasks}) == 4
+    calls = [(start, end, t["thread"]) for t in tasks for start, end in t["feeds"]]
+    assert len(calls) >= 8, calls
+    assert any(
+        a_thread != b_thread and a_start < b_end and b_start < a_end
+        for a_start, a_end, a_thread in calls
+        for b_start, b_end, b_thread in calls
+    ), calls
 
 
 def test_plan_has_no_chromosome_grouping(sail_at, parquet_dirs, capsys):
@@ -164,12 +179,42 @@ def test_consecutive_queries_do_not_share_index(sail_at, large_dirs, parquet_dir
     assert row_multiset("overlap", first) == overlap_expected[(a, b)]
     assert row_multiset("overlap", second) == overlap_expected[(b, a)]
     assert _native.index_builds() - before == 2
-    # The index of a query is dropped when the next query arrives: memory does not grow.
-    probe, indexed = large_dirs
-    build_query(spark, "overlap", probe, indexed, result="count").collect()
+
+
+def test_memory_does_not_grow_from_query_to_query(sail_at, large_dirs, parquet_dirs):
+    """The index of a query is dropped when the next query arrives: four queries indexing 1.2
+    million intervals (an index of tens of MB) leave the server's memory where the first one
+    left it, not three indexes higher."""
+    a, _ = parquet_dirs
+    large, _ = large_dirs
+    spark = sail_at(2)
+
+    def run():
+        build_query(spark, "overlap", a, large, result="count", overlap_side="right").collect()
+
+    run()
     after_first = _rss_bytes()
-    build_query(spark, "overlap", probe, indexed, result="count").collect()
-    assert _rss_bytes() <= after_first * 1.10
+    for _ in range(3):
+        run()
+    assert _rss_bytes() - after_first < 100 * 2**20
+
+
+def test_probe_files_with_extra_columns(sail_at, parquet_dirs, overlap_expected, tmp_path):
+    """Probe files with another column before the interval columns: the tasks plan on the three
+    columns Sail sends, not on the files' schema."""
+    a, b = parquet_dirs
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    for path in sorted(Path(a).glob("*.parquet")):
+        table = pq.read_table(path)
+        names = pa.array([f"name{i}" for i in range(table.num_rows)], pa.string())
+        pq.write_table(table.add_column(0, "name", names), probe / path.name)
+    spark = sail_at(2)
+    rows = build_query(spark, "overlap", probe, b, overlap_side="right").toArrow()
+    assert row_multiset("overlap", rows) == overlap_expected[(a, b)]
+    expected = overlap_expected[(a, b)]
+    result = build_query(spark, "overlap", probe, b, result="checksum", overlap_side="right").toArrow()
+    assert mode_a_totals(result) == (sum(expected.values()), checksum_rows("overlap", expected.elements()))
 
 
 def test_missing_indexed_path_errors_and_server_survives(sail_at, parquet_dirs, overlap_expected, tmp_path):

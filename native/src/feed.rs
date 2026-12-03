@@ -211,8 +211,9 @@ impl Driver {
     /// Pushes `batch` through the plan; the batches the plan emitted meanwhile.
     pub async fn feed(&mut self, batch: RecordBatch) -> Result<Vec<RecordBatch>> {
         if self.done {
-            // The plan ended without asking for more input (it cannot, while the leaf is open).
-            return Err(DataFusionError::Internal("the plan ended before its input".into()));
+            // The plan ended without reading all of its input (a plan may stop early): the rest
+            // of the input does not change the result.
+            return Ok(Vec::new());
         }
         let sender = self
             .sender

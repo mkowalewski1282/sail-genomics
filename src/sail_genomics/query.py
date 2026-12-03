@@ -53,7 +53,8 @@ def ddl(schema: pa.Schema) -> str:
 
 def request(op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS, *,
             result: str = "rows", overlap_side: str = "smaller") -> dict:
-    """The request of a query (native/src/request.rs), checked."""
+    """The request of a query (native/src/request.rs), checked, with the probe input chosen
+    (`probe`: for overlap by `overlap_side` and the Parquet footers, otherwise df1)."""
     if op not in OUTPUT_COLUMNS:
         raise ValueError(f"unknown operation {op!r}")
     if (op in UNARY_OPS) != (right is None):
@@ -73,23 +74,28 @@ def request(op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPU
     }
     if right is not None:
         req["right"] = {"name": "df2", "path": os.fspath(right)}
+    req["probe"] = "df1"
+    if op == "overlap":
+        from sail_genomics import _native
+
+        if _native.overlap_indexes_df1(req["left"]["path"], req["right"]["path"], overlap_side):
+            req["probe"] = "df2"
     return req
 
 
 def probe_path(req: dict) -> str:
     """The input the tasks read (the other one is indexed)."""
-    from sail_genomics import _native
-
-    left = req["left"]["path"]
-    if req["op"] == "overlap" and _native.overlap_indexes_df1(left, req["right"]["path"], req["overlap_side"]):
-        return req["right"]["path"]
-    return left
+    return req["left" if req["probe"] == "df1" else "right"]["path"]
 
 
 def build_query(spark, op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS, *,
                 result: str = "rows", overlap_side: str = "smaller"):
     """A query (a lazy DataFrame) of an operation on Parquet inputs (a file or a directory of
-    files). Sets `spark.sql.execution.arrow.useLargeVarTypes=false` in the session."""
+    files). Sets `spark.sql.execution.arrow.useLargeVarTypes=false` in the session.
+
+    The query identifier is fixed here: executing the same DataFrame again, with no other query
+    in between, uses the index the server built for its first execution (input files rewritten
+    in between are not read again). Build a new query for every run."""
     from sail_genomics import _native
 
     req = request(op, left, right, cols, result=result, overlap_side=overlap_side)

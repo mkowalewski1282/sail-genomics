@@ -8,6 +8,7 @@
 //!  "cols": [chrom, start, end],
 //!  "params": {"strict", "k", "include_overlaps", "compute_distance", "coverage", "min_dist"},
 //!  "overlap_side": "smaller" | "right",
+//!  "probe": "df1" | "df2" (the input the client reads as the probe input; df1 if left out),
 //!  "result": "rows" | "count" | "checksum"}
 //! ```
 //!
@@ -31,6 +32,8 @@ pub struct Request {
     pub payload: DistPayload,
     pub cols: Cols,
     pub overlap_side: OverlapSide,
+    /// The table the client reads as the probe input; the tasks plan on Sail's batches of it.
+    pub probe: TableRef,
     pub mode: ResultMode,
 }
 
@@ -88,6 +91,15 @@ impl Request {
             other => return Err(PyValueError::new_err(format!("request: result {other:?} is not rows|count|checksum"))),
         };
         let df1 = table(dict, "left")?;
+        let df2 = match op {
+            DistOp::Merge => None,
+            _ => Some(table(dict, "right")?),
+        };
+        let probe = match (param(Some(dict), "probe", "df1".to_string())?.as_str(), &df2) {
+            ("df1", _) => df1.clone(),
+            ("df2", Some(df2)) => df2.clone(),
+            (other, _) => return Err(PyValueError::new_err(format!("request: probe {other:?} is not df1|df2 of {op_name}"))),
+        };
         let payload = match op {
             DistOp::Merge => {
                 let min_dist: i64 = param(params, "min_dist", 0)?;
@@ -97,7 +109,7 @@ impl Request {
                 DistPayload::Merge { table: df1, cols: cols.clone(), min_dist, strict }
             }
             _ => {
-                let df2 = table(dict, "right")?;
+                let df2 = df2.expect("two tables");
                 match op {
                     DistOp::Overlap => DistPayload::Overlap { left: df1, right: df2, cols: cols.clone(), strict },
                     DistOp::Nearest => DistPayload::Nearest {
@@ -129,6 +141,6 @@ impl Request {
                 }
             }
         };
-        Ok(Self { op, query_id, payload, cols, overlap_side, mode })
+        Ok(Self { op, query_id, payload, cols, overlap_side, probe, mode })
     }
 }

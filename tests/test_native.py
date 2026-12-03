@@ -69,3 +69,13 @@ def test_mode_a_totals_read_the_checksum_back_as_u64():
     big = (1 << 64) - 5  # carried as -5
     table = pa.table({"rows": [3, 0, 4], "checksum": [big - (1 << 64), 0, 7]})
     assert query.mode_a_totals(table) == (7, (big + 7) % (1 << 64))
+
+
+def test_task_without_batches_returns_zero_row(parquet_dirs):
+    """A task Sail gives no batches still returns its row in result mode A (the module plans on
+    the probe table's interval columns from its files)."""
+    from sail_genomics.udf import probe_partition
+
+    a, b = parquet_dirs
+    out = list(probe_partition(iter(()), query.request("overlap", a, b, result="checksum")))
+    assert [batch.to_pylist() for batch in out] == [[{"rows": 0, "checksum": 0}]]

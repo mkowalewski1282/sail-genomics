@@ -28,6 +28,8 @@ python-source = "src"
 module-name = "sail_genomics._native"
 profile = "release"
 features = ["pyo3/extension-module"]
+# Build exactly native/Cargo.lock (the pinned kernels and their dependencies).
+locked = true
 
 [tool.uv]
 # uv 0.12.x from 0.12.22 on; CI pins 0.12.22 in the setup-uv step of the workflow.
