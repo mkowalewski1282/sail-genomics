@@ -38,11 +38,28 @@ def test_overlap_side_follows_the_footers(parquet_dirs):
     assert _native.overlap_indexes_df1(str(b), str(a), "right") is False
 
 
-def test_operations_not_implemented_yet_are_rejected(parquet_dirs):
+def test_merge_is_not_a_probe(parquet_dirs):
     a, _ = parquet_dirs
     schema = pa.schema([("contig", pa.string()), ("pos_start", pa.int32()), ("pos_end", pa.int32())])
-    with pytest.raises(NotImplementedError, match="merge"):
+    with pytest.raises(ValueError, match="MergePhase"):
         _native.Probe(query.request("merge", a), schema)
+
+
+def test_merge_phase_rejects_bad_arguments():
+    with pytest.raises(ValueError, match="min_dist"):
+        _native.MergePhase("partial", ["c", "s", "e"], -1, True, "rows")
+    with pytest.raises(ValueError, match="phase"):
+        _native.MergePhase("middle", ["c", "s", "e"], 0, True, "rows")
+
+
+def test_final_merge_phase_rejects_nulls():
+    final = _native.MergePhase("final", ["contig", "pos_start", "pos_end"], 0, True, "rows")
+    batch = pa.record_batch(
+        {"contig": ["chr1", None], "pos_start": [1, 2], "pos_end": [3, 4], "n_intervals": [1, 1]},
+        schema=pa.schema([("contig", pa.string()), ("pos_start", pa.int64()), ("pos_end", pa.int64()), ("n_intervals", pa.int64())]),
+    )
+    with pytest.raises(RuntimeError, match="final merge phase"):
+        final.feed(batch)
 
 
 @pytest.mark.parametrize(

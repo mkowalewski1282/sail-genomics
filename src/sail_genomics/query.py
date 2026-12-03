@@ -63,6 +63,8 @@ def request(op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPU
         raise ValueError(f"result must be one of {RESULTS}, got {result!r}")
     if overlap_side not in OVERLAP_SIDES:
         raise ValueError(f"overlap_side must be one of {OVERLAP_SIDES}, got {overlap_side!r}")
+    if op == "merge" and (params or {}).get("min_dist", 0) < 0:
+        raise ValueError(f"merge: min_dist must be >= 0, got {params['min_dist']}")
     req = {
         "op": op,
         "query_id": secrets.randbits(128),
@@ -102,6 +104,10 @@ def build_query(spark, op: str, left, right=None, cols: tuple[str, str, str] = D
     in between are not read again). Build a new query for every run."""
     from sail_genomics import _native
 
+    if op == "merge":
+        if right is not None:
+            raise ValueError("merge requires one table")
+        return merge_query(spark, left, cols, result=result, params=params)
     req = request(op, left, right, cols, result=result, overlap_side=overlap_side, params=params)
     schema = ddl(_native.output_schema(req))
     spark.conf.set(LARGE_VAR_TYPES, "false")
@@ -112,6 +118,48 @@ def build_query(spark, op: str, left, right=None, cols: tuple[str, str, str] = D
         yield from probe_partition(batches, req)
 
     return spark.read.parquet(probe_path(req)).select(*cols).mapInArrow(task, schema)
+
+
+def merge_query(spark, left, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS, *, result: str = "rows",
+                params: dict | None = None, wrap=None):
+    """Merge in two phases (`build_query(spark, "merge", ...)`):
+
+        read.parquet(left).select(cols)
+            .mapInArrow(partial)   # P tasks: each merges its part of the input
+            .coalesce(1)           # the partial results to one task (phase 1 stays P tasks)
+            .mapInArrow(final)     # sorts them, glues the intervals meeting at the seams
+
+    The sort is in the final task (`MergePhase`), not a `sortWithinPartitions` before it: Sail
+    drops a sort placed under `mapInArrow`. `wrap(phase, task)`, when given, replaces the task
+    function of a phase (`"partial"` or `"final"`) - for diagnostics."""
+    from sail_genomics import _native
+
+    req = request("merge", left, None, cols, result=result, params=params)
+    min_dist = int(req["params"].get("min_dist", 0))
+    strict = bool(req["params"].get("strict", True))
+    c, s, e = cols
+    partial_schema = f"{c} string, {s} long, {e} long, n_intervals long"
+    final_schema = ddl(_native.output_schema(req))
+    spark.conf.set(LARGE_VAR_TYPES, "false")
+
+    def partial(batches):
+        from sail_genomics.udf import merge_partition
+
+        yield from merge_partition(batches, "partial", list(cols), min_dist, strict, "rows")
+
+    def final(batches):
+        from sail_genomics.udf import merge_partition
+
+        yield from merge_partition(batches, "final", list(cols), min_dist, strict, result)
+
+    if wrap is not None:
+        partial, final = wrap("partial", partial), wrap("final", final)
+    return (
+        spark.read.parquet(probe_path(req)).select(*cols)
+        .mapInArrow(partial, partial_schema)
+        .coalesce(1)
+        .mapInArrow(final, final_schema)
+    )
 
 
 def mode_a_totals(table: pa.Table) -> tuple[int, int]:

@@ -26,3 +26,18 @@ def probe_partition(batches: Iterator[pa.RecordBatch], request: dict) -> Iterato
     if probe is None:
         probe = _native.Probe(request, None)
     yield from probe.finish()
+
+
+def merge_partition(batches: Iterator[pa.RecordBatch], phase: str, cols: list[str], min_dist: int,
+                    strict: bool, result: str) -> Iterator[pa.RecordBatch]:
+    """One task of a phase of merge (`partial` or `final`, `sail_genomics._native.MergePhase`)."""
+    from sail_genomics import _native
+
+    task = None
+    for batch in batches:
+        if task is None:
+            task = _native.MergePhase(phase, cols, min_dist, strict, result, batch.schema)
+        yield from task.feed(batch)
+    if task is None:
+        task = _native.MergePhase(phase, cols, min_dist, strict, result, None)
+    yield from task.finish()

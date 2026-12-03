@@ -62,6 +62,16 @@ fn table(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<TableRef> {
     Ok(TableRef::new(name, path))
 }
 
+/// The result mode named `result` (`rows`, `count` or `checksum`).
+pub fn result_mode(result: &str) -> PyResult<ResultMode> {
+    match result {
+        "rows" => Ok(ResultMode::Full),
+        "count" => Ok(ResultMode::Count),
+        "checksum" => Ok(ResultMode::Checksum),
+        other => Err(PyValueError::new_err(format!("result {other:?} is not rows|count|checksum"))),
+    }
+}
+
 impl Request {
     pub fn parse(dict: &Bound<'_, PyDict>) -> PyResult<Self> {
         let op_name: String = item(dict, "op")?.extract()?;
@@ -84,12 +94,7 @@ impl Request {
             "right" => OverlapSide::Right,
             other => return Err(PyValueError::new_err(format!("request: overlap_side {other:?} is not smaller|right"))),
         };
-        let mode = match param(Some(dict), "result", "rows".to_string())?.as_str() {
-            "rows" => ResultMode::Full,
-            "count" => ResultMode::Count,
-            "checksum" => ResultMode::Checksum,
-            other => return Err(PyValueError::new_err(format!("request: result {other:?} is not rows|count|checksum"))),
-        };
+        let mode = result_mode(&param(Some(dict), "result", "rows".to_string())?)?;
         let df1 = table(dict, "left")?;
         let df2 = match op {
             DistOp::Merge => None,

@@ -24,8 +24,9 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::prelude::SessionContext;
-use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -34,7 +35,8 @@ use genomics_interval_kernels::indexed_probe::index_builds_in_process;
 use genomics_interval_kernels::plan::{IndexParams, ProbeSource, plan_operation, result_schema};
 use genomics_interval_kernels::result_sink::{RenamedColumns, ResultSinkExec, normalized_columns};
 use genomics_interval_kernels::session::{bio_session_config, read_view_types, register_source};
-use genomics_interval_kernels::types::{IndexMode, OverlapSide};
+use genomics_interval_kernels::two_phase_merge::{FinalMergeExec, PartialMergeExec, merge_ordering, merge_schema};
+use genomics_interval_kernels::types::{IndexMode, OverlapSide, ResultMode};
 use genomics_interval_kernels::{Cols, DistOp, TableRef};
 
 use crate::feed::{Driver, FeedExec, FeedSender, block_on};
@@ -111,6 +113,8 @@ impl ProbeSource for SailProbe {
 
 /// What a task returns.
 enum Output {
+    /// The batches of the plan as they are (the partial results of merge's first phase).
+    Raw,
     /// The result rows, in the normalized schema (`normalized_columns`; renaming, no copy).
     Rows(RenamedColumns),
     /// Result mode A: the row `{rows, checksum}` of the task as two `Int64` columns.
@@ -132,6 +136,7 @@ impl Output {
         batches
             .iter()
             .map(|batch| match self {
+                Output::Raw => Ok(batch.clone()),
                 Output::Rows(renamed) => renamed.apply(batch),
                 Output::ModeA => {
                     let rows = batch.column(0).as_primitive::<UInt64Type>();
@@ -152,7 +157,11 @@ impl Output {
 struct Task {
     driver: Driver,
     output: Output,
+    /// The schema of the batches the plan's leaf takes.
     probe_schema: SchemaRef,
+    /// The batches are relabelled with `probe_schema` (the same arrays, the same types, the
+    /// leaf's nullability) instead of being compared with it: the final phase of merge.
+    relabel: bool,
 }
 
 /// The schema of a task's batches when the task got none: the probe table's interval columns
@@ -186,30 +195,82 @@ impl Task {
         };
         let state = session.state();
         let plan = plan_operation(&session, &state, &request.payload, &probe, &index).await?;
-        let columns = normalized_columns(request.op, &request.cols);
-        let (plan, output): (Arc<dyn ExecutionPlan>, Output) = if request.mode.is_mode_a() {
-            (Arc::new(ResultSinkExec::try_new(plan, request.op, request.mode, columns)?), Output::ModeA)
-        } else {
-            let pairs = columns.0.iter().map(|(from, to)| (from.as_str(), to.as_str()));
-            let renamed = RenamedColumns::try_new(&plan.schema(), pairs)?;
-            (plan, Output::Rows(renamed))
-        };
+        let (plan, output) = with_result_mode(plan, request.op, request.mode, &request.cols)?;
+        Self::start(plan, probe.take_sender()?, output, &session, false)
+    }
+
+    /// Executes the plan of a task (one partition) over its leaf.
+    fn start(plan: Arc<dyn ExecutionPlan>, sender: FeedSender, output: Output, session: &SessionContext, relabel: bool) -> Result<Self> {
         let partitions = plan.properties().partitioning.partition_count();
         if partitions != 1 {
             return Err(DataFusionError::Internal(format!("the plan of a task has {partitions} partitions")));
         }
-        let sender = probe.take_sender()?;
         let probe_schema = sender.schema();
         let stream = plan.execute(0, session.task_ctx())?;
-        Ok(Self { driver: Driver::new(sender, stream), output, probe_schema })
+        Ok(Self { driver: Driver::new(sender, stream), output, probe_schema, relabel })
+    }
+
+    /// Pushes one batch of the task through its plan.
+    fn feed(&mut self, batch: RecordBatch) -> Result<Vec<RecordBatch>> {
+        let batch = if self.relabel {
+            RecordBatch::try_new(Arc::clone(&self.probe_schema), batch.columns().to_vec()).map_err(|e| {
+                DataFusionError::Execution(format!("the input of the final merge phase does not fit {:?}: {e}", self.probe_schema))
+            })?
+        } else if batch.schema().fields() != self.probe_schema.fields() {
+            return Err(DataFusionError::Execution(format!(
+                "a batch of schema {:?} in a task planned for {:?}",
+                batch.schema(),
+                self.probe_schema
+            )));
+        } else {
+            batch
+        };
+        let batches = block_on(self.driver.feed(batch))?;
+        self.output.convert(batches)
+    }
+
+    fn finish(mut self) -> Result<Vec<RecordBatch>> {
+        let batches = block_on(self.driver.finish())?;
+        self.output.convert(batches)
     }
 }
 
-/// The operations the module runs so far.
+/// `plan` with the result of `mode` on top: the sink of result mode A, or the normalized columns.
+fn with_result_mode(plan: Arc<dyn ExecutionPlan>, op: DistOp, mode: ResultMode, cols: &Cols) -> Result<(Arc<dyn ExecutionPlan>, Output)> {
+    let columns = normalized_columns(op, cols);
+    Ok(if mode.is_mode_a() {
+        (Arc::new(ResultSinkExec::try_new(plan, op, mode, columns)?), Output::ModeA)
+    } else {
+        let pairs = columns.0.iter().map(|(from, to)| (from.as_str(), to.as_str()));
+        let renamed = RenamedColumns::try_new(&plan.schema(), pairs)?;
+        (plan, Output::Rows(renamed))
+    })
+}
+
+/// `feed` of a task held by a Python object (GIL released).
+fn feed_task(py: Python<'_>, task: &Mutex<Option<Task>>, batch: RecordBatch) -> PyResult<Vec<PyArrowType<RecordBatch>>> {
+    let out = py.detach(|| {
+        let mut guard = task.lock().unwrap();
+        let task = guard.as_mut().ok_or_else(|| DataFusionError::Internal("feed after finish".into()))?;
+        task.feed(batch)
+    });
+    Ok(out.map_err(py_err)?.into_iter().map(PyArrowType).collect())
+}
+
+/// `finish` of a task held by a Python object (GIL released).
+fn finish_task(py: Python<'_>, task: &Mutex<Option<Task>>) -> PyResult<Vec<PyArrowType<RecordBatch>>> {
+    let out = py.detach(|| {
+        let task = task.lock().unwrap().take().ok_or_else(|| DataFusionError::Internal("finish called twice".into()))?;
+        task.finish()
+    });
+    Ok(out.map_err(py_err)?.into_iter().map(PyArrowType).collect())
+}
+
+/// The operations a `Probe` runs: the indexed ones (merge runs as `MergePhase` tasks).
 fn check_supported(op: DistOp) -> PyResult<()> {
     match op {
-        DistOp::Overlap | DistOp::Nearest | DistOp::Coverage | DistOp::Subtract => Ok(()),
-        other => Err(PyNotImplementedError::new_err(format!("{} is not implemented yet", other.as_str()))),
+        DistOp::Merge => Err(PyValueError::new_err("merge runs as MergePhase tasks, not as a Probe")),
+        _ => Ok(()),
     }
 }
 
@@ -238,32 +299,91 @@ impl Probe {
 
     /// Pushes one batch of the task through the kernel; the result batches produced meanwhile.
     fn feed(&self, py: Python<'_>, batch: PyArrowType<RecordBatch>) -> PyResult<Vec<PyArrowType<RecordBatch>>> {
-        let batch = batch.0;
-        let out = py.detach(|| {
-            let mut guard = self.task.lock().unwrap();
-            let task = guard.as_mut().ok_or_else(|| DataFusionError::Internal("feed after finish".into()))?;
-            if batch.schema().fields() != task.probe_schema.fields() {
-                return Err(DataFusionError::Execution(format!(
-                    "a batch of schema {:?} in a task planned for {:?}",
-                    batch.schema(),
-                    task.probe_schema
-                )));
-            }
-            let batches = block_on(task.driver.feed(batch))?;
-            task.output.convert(batches)
-        });
-        Ok(out.map_err(py_err)?.into_iter().map(PyArrowType).collect())
+        feed_task(py, &self.task, batch.0)
     }
 
     /// Ends the task's input; the remaining result batches (in result mode A the task's row).
     fn finish(&self, py: Python<'_>) -> PyResult<Vec<PyArrowType<RecordBatch>>> {
-        let out = py.detach(|| {
-            let mut guard = self.task.lock().unwrap();
-            let mut task = guard.take().ok_or_else(|| DataFusionError::Internal("finish called twice".into()))?;
-            let batches = block_on(task.driver.finish())?;
-            task.output.convert(batches)
-        });
-        Ok(out.map_err(py_err)?.into_iter().map(PyArrowType).collect())
+        finish_task(py, &self.task)
+    }
+}
+
+/// One task of merge's two phases (`two_phase_merge.rs` of the kernels):
+///
+/// - `partial` (P tasks): `PartialMergeExec` over the task's batches; returns the task's merged
+///   intervals in `merge_schema` (chromosome, start, end, `n_intervals`), sorted;
+/// - `final` (one task, after `coalesce(1)`): `FinalMergeExec` glues the partial results at the
+///   seams and adds up their counts; `result` as in `Probe`. Its input must be sorted, and
+///   Sail drops a sort placed under `mapInArrow` (its `MapPartitionsExec` neither requires nor
+///   keeps an order), so the task sorts it: `SortExec` by chromosome, start and end - the
+///   operator Sail's own sort would have been. The batches come from Sail with nullable fields;
+///   they are relabelled with `merge_schema` (non-nullable, the same arrays; a null is an error).
+#[pyclass(module = "sail_genomics._native")]
+struct MergePhase {
+    task: Mutex<Option<Task>>,
+}
+
+#[pymethods]
+impl MergePhase {
+    #[new]
+    #[pyo3(signature = (phase, cols, min_dist, strict, result, input_schema=None))]
+    fn new(
+        py: Python<'_>,
+        phase: &str,
+        cols: Vec<String>,
+        min_dist: i64,
+        strict: bool,
+        result: &str,
+        input_schema: Option<PyArrowType<Schema>>,
+    ) -> PyResult<Self> {
+        let [c, s, e]: [String; 3] = cols
+            .try_into()
+            .map_err(|_| PyValueError::new_err("merge: cols must name three columns"))?;
+        let cols = Cols(c, s, e);
+        if min_dist < 0 {
+            return Err(PyValueError::new_err(format!("merge: min_dist must be >= 0, got {min_dist}")));
+        }
+        let mode = request::result_mode(result)?;
+        let input_schema = input_schema.map(|s| Arc::new(s.0));
+        if let Some(schema) = &input_schema {
+            check_var_types(schema)?;
+        }
+        let task = match phase {
+            "partial" => py.detach(|| {
+                // A task without batches: any schema with the interval columns (no rows meet it).
+                let schema = input_schema.unwrap_or_else(|| {
+                    Arc::new(Schema::new(vec![
+                        Field::new(&cols.0, DataType::Utf8, true),
+                        Field::new(&cols.1, DataType::Int64, true),
+                        Field::new(&cols.2, DataType::Int64, true),
+                    ]))
+                });
+                let (leaf, sender) = FeedExec::new(schema);
+                let plan = Arc::new(PartialMergeExec::try_new(leaf, cols, min_dist, strict)?);
+                Task::start(plan, sender, Output::Raw, &task_session(), false)
+            }),
+            "final" => py.detach(|| {
+                let (leaf, sender) = FeedExec::new(merge_schema(&cols));
+                let ordering = merge_ordering(&leaf.schema());
+                let sorted = Arc::new(SortExec::new(ordering, leaf));
+                let plan = Arc::new(FinalMergeExec::try_new(sorted, cols.clone(), min_dist, strict)?);
+                let (plan, output) = with_result_mode(plan, DistOp::Merge, mode, &cols)?;
+                Task::start(plan, sender, output, &task_session(), true)
+            }),
+            other => return Err(PyValueError::new_err(format!("merge: phase {other:?} is not partial|final"))),
+        }
+        .map_err(py_err)?;
+        Ok(Self { task: Mutex::new(Some(task)) })
+    }
+
+    /// Pushes one batch of the task through its phase; the batches produced meanwhile.
+    fn feed(&self, py: Python<'_>, batch: PyArrowType<RecordBatch>) -> PyResult<Vec<PyArrowType<RecordBatch>>> {
+        feed_task(py, &self.task, batch.0)
+    }
+
+    /// Ends the task's input; the remaining batches.
+    fn finish(&self, py: Python<'_>) -> PyResult<Vec<PyArrowType<RecordBatch>>> {
+        finish_task(py, &self.task)
     }
 }
 
@@ -333,5 +453,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(index_builds, m)?)?;
     m.add_function(wrap_pyfunction!(output_schema, m)?)?;
     m.add_class::<Probe>()?;
+    m.add_class::<MergePhase>()?;
     Ok(())
 }
