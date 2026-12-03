@@ -88,7 +88,9 @@ def _corrupt_data_pages(directory: Path) -> None:
 def test_builder_failure_fails_all_tasks(sail_at, large_dirs, tmp_path):
     """A df2 that cannot be read, P=4: the task building the index fails, the tasks waiting for it
     fail too (each tries the build in turn), none hangs - all within 30 s. Sail retries failed
-    tasks, so every attempt of every task is recorded and every one must have failed."""
+    tasks, so every attempt of every task is recorded and every one must have failed: with the
+    read error, or - a retry still running when the query failed - stopped by Sail (its input
+    stream raises "stop signal received")."""
     probe, indexed = large_dirs
     broken = tmp_path / "broken"
     shutil.copytree(indexed, broken)
@@ -126,8 +128,9 @@ def test_builder_failure_fails_all_tasks(sail_at, large_dirs, tmp_path):
         time.sleep(0.1)
     assert time.monotonic() - started < 30
     attempts = [json.loads(line) for line in lines]
-    assert len(attempts) >= 4 and len({a["thread"] for a in attempts}) == 4, attempts
-    assert all("Parquet" in a["outcome"] for a in attempts), attempts
+    read_errors = [a for a in attempts if "Parquet" in a["outcome"]]
+    assert len(read_errors) >= 4 and len({a["thread"] for a in read_errors}) == 4, attempts
+    assert all("Parquet" in a["outcome"] or "stop signal" in a["outcome"] for a in attempts), attempts
 
 
 def test_server_survives_builder_failure(sail_at, parquet_dirs, parquet_expected):

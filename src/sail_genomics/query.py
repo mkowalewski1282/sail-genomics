@@ -162,6 +162,16 @@ def merge_query(spark, left, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS,
     )
 
 
+def stream_tables(df):
+    """The result of a query as Arrow tables, received while the tasks compute (Spark Connect's
+    `to_table_as_iterator`, which `toLocalIterator` uses, without converting to rows). Use with
+    `result="rows"`: the tables come in the order the tasks produce them."""
+    client = df.sparkSession.client
+    for item in client.to_table_as_iterator(df._plan.to_proto(client), df._plan.observations):
+        if isinstance(item, pa.Table):
+            yield item
+
+
 def mode_a_totals(table: pa.Table) -> tuple[int, int]:
     """The rows and the checksum of a result mode A query: the tasks' rows added up, their
     checksums (u64 carried as i64) added modulo 2^64."""
