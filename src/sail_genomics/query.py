@@ -52,7 +52,7 @@ def ddl(schema: pa.Schema) -> str:
 
 
 def request(op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS, *,
-            result: str = "rows", overlap_side: str = "smaller") -> dict:
+            result: str = "rows", overlap_side: str = "smaller", params: dict | None = None) -> dict:
     """The request of a query (native/src/request.rs), checked, with the probe input chosen
     (`probe`: for overlap by `overlap_side` and the Parquet footers, otherwise df1)."""
     if op not in OUTPUT_COLUMNS:
@@ -68,7 +68,7 @@ def request(op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPU
         "query_id": secrets.randbits(128),
         "left": {"name": "df1", "path": os.fspath(left)},
         "cols": list(cols),
-        "params": {},
+        "params": dict(params or {}),
         "overlap_side": overlap_side,
         "result": result,
     }
@@ -89,16 +89,20 @@ def probe_path(req: dict) -> str:
 
 
 def build_query(spark, op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS, *,
-                result: str = "rows", overlap_side: str = "smaller"):
+                result: str = "rows", overlap_side: str = "smaller", params: dict | None = None):
     """A query (a lazy DataFrame) of an operation on Parquet inputs (a file or a directory of
     files). Sets `spark.sql.execution.arrow.useLargeVarTypes=false` in the session.
+
+    `params`: the operation's parameters (`strict`, nearest's `k`, `include_overlaps`,
+    `compute_distance`, coverage's `coverage`, merge's `min_dist`); left out - the values of the
+    benchmark scenarios (strict 0-based intervals, k = 1 with overlaps and distances).
 
     The query identifier is fixed here: executing the same DataFrame again, with no other query
     in between, uses the index the server built for its first execution (input files rewritten
     in between are not read again). Build a new query for every run."""
     from sail_genomics import _native
 
-    req = request(op, left, right, cols, result=result, overlap_side=overlap_side)
+    req = request(op, left, right, cols, result=result, overlap_side=overlap_side, params=params)
     schema = ddl(_native.output_schema(req))
     spark.conf.set(LARGE_VAR_TYPES, "false")
 

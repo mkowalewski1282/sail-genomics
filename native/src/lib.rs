@@ -208,7 +208,7 @@ impl Task {
 /// The operations the module runs so far.
 fn check_supported(op: DistOp) -> PyResult<()> {
     match op {
-        DistOp::Overlap => Ok(()),
+        DistOp::Overlap | DistOp::Nearest | DistOp::Coverage | DistOp::Subtract => Ok(()),
         other => Err(PyNotImplementedError::new_err(format!("{} is not implemented yet", other.as_str()))),
     }
 }

@@ -39,10 +39,10 @@ def test_overlap_side_follows_the_footers(parquet_dirs):
 
 
 def test_operations_not_implemented_yet_are_rejected(parquet_dirs):
-    a, b = parquet_dirs
+    a, _ = parquet_dirs
     schema = pa.schema([("contig", pa.string()), ("pos_start", pa.int32()), ("pos_end", pa.int32())])
-    with pytest.raises(NotImplementedError, match="nearest"):
-        _native.Probe(query.request("nearest", a, b), schema)
+    with pytest.raises(NotImplementedError, match="merge"):
+        _native.Probe(query.request("merge", a), schema)
 
 
 @pytest.mark.parametrize(
