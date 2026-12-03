@@ -1,9 +1,5 @@
-"""Oracle for data in the databio-8p layout: local polars-bio, result in the
-normalized schema (src/sail_genomics/schema.py).
-
-Complements the oracles in tests/*_oracle.py, which work on a set of five
-intervals with a `name` column; this one works on arbitrary Parquet files.
-"""
+"""The oracle of the tests: the polars-bio library called directly on Parquet files in the
+databio-8p layout, the result in the normalized schema (src/sail_genomics/schema.py)."""
 
 from __future__ import annotations
 
@@ -13,7 +9,6 @@ import polars as pl
 import polars_bio as pb
 
 from sail_genomics.schema import DEFAULT_INPUT_COLUMNS as COLUMNS
-from sail_genomics.schema import rename_polars_bio as normalize_polars_bio
 
 
 def _reset_pb_context() -> None:
@@ -50,4 +45,32 @@ def reference(
         result = getattr(pb, op)(left, right, cols1=c, cols2=c)
     else:
         raise ValueError(f"unknown operation {op!r}")
-    return normalize_polars_bio(op, result.collect(), tuple(cols))
+    return rename_polars_bio(op, result.collect(), tuple(cols))
+
+
+def _names(op: str, cols: tuple[str, str, str]) -> dict[str, str]:
+    """Column names of a polars-bio result -> the normalized schema."""
+    c, s, e = cols
+    if op in ("overlap", "nearest"):
+        names = {
+            f"{c}_1": "chrom_1", f"{s}_1": "start_1", f"{e}_1": "end_1",
+            f"{c}_2": "chrom_2", f"{s}_2": "start_2", f"{e}_2": "end_2",
+        }
+        if op == "nearest":
+            names["distance"] = "distance"
+        return names
+    names = {c: "chrom", s: "start", e: "end"}
+    if op == "coverage":
+        names["coverage"] = "coverage"
+    elif op == "merge":
+        names["n_intervals"] = "n_intervals"
+    return names
+
+
+def rename_polars_bio(op: str, df: pl.DataFrame, pb_cols: tuple[str, str, str]) -> pl.DataFrame:
+    """A polars-bio result -> the columns of the normalized schema, in OUTPUT_COLUMNS order."""
+    names = _names(op, pb_cols)
+    missing = [src for src in names if src not in df.columns]
+    if missing:
+        raise KeyError(f"{op}: polars-bio result lacks columns {missing}; has {df.columns}")
+    return df.select([pl.col(src).alias(dst) for src, dst in names.items()])

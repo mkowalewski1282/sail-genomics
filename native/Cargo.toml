@@ -1,0 +1,30 @@
+[package]
+name = "sail-genomics-native"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The native module of sail-genomics: the shared interval kernels inside Sail's mapInArrow tasks"
+
+[lib]
+# Imported as `sail_genomics._native` (pyproject.toml, [tool.maturin]).
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The kernels, the index and the planning of the operations - the same code ballista-genomics
+# runs. Pinned by rev; a local checkout only through `cargo --config` with a `[patch]` (README of
+# genomics-interval-kernels), never through a committed file.
+genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "2acdf1733d6b94a71586b0bc8fbecd33b080d55a" }
+datafusion = "=55.2.0"
+# Batches cross between pyarrow and arrow-rs through the C Data Interface (no copy); the arrow
+# version of DataFusion 55.2. The crate itself rather than the `pyarrow` feature of `arrow`: with
+# the feature, `arrow` and so DataFusion would depend on pyo3 and be rebuilt whenever pyo3's
+# build configuration changes (every isolated build of the package has a new Python path).
+arrow-pyarrow = "59"
+# `extension-module` is enabled by maturin (pyproject.toml), not here, so that `cargo test`
+# links against libpython.
+pyo3 = "0.29"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
+futures = "0.3"
+async-trait = "0.1"

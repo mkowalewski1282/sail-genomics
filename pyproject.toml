@@ -1,29 +1,47 @@
 [project]
 name = "sail-genomics"
 version = "0.1.0"
-description = "polars-bio genomic interval operations on Sail (Spark Connect) through applyInArrow"
+description = "Genomic interval operations on Sail (Spark Connect): the shared interval kernels in mapInArrow tasks"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "pysail==0.7.*",
     "pyspark[connect]==4.2.*",
-    "polars-bio==0.37.*",
     "pyarrow>=24,<25",
-    "polars>=2.1,<2.2",
 ]
 
 [dependency-groups]
-dev = ["pytest>=9.1"]
+# The polars-bio library (and polars) only as the oracle of the tests.
+dev = ["pytest>=9.1", "polars-bio==0.37.*", "polars>=2.1,<2.2"]
 
 [build-system]
-requires = ["uv_build>=0.12.22,<0.13"]
-build-backend = "uv_build"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+# The native module sail_genomics._native (native/): built in release mode also for an editable
+# install, since the tests and the measurements run its kernels.
+[tool.maturin]
+manifest-path = "native/Cargo.toml"
+python-source = "src"
+module-name = "sail_genomics._native"
+profile = "release"
+features = ["pyo3/extension-module"]
 
 [tool.uv]
 # uv 0.12.x from 0.12.22 on; CI pins 0.12.22 in the setup-uv step of the workflow.
 required-version = ">=0.12.22,<0.13"
 package = true
+# Rebuild the native module when its sources or build configuration change.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "native/Cargo.toml" },
+    { file = "native/Cargo.lock" },
+    { file = "native/build.rs" },
+    { file = "native/src/**/*.rs" },
+    { file = ".cargo/config.toml" },
+    { file = "rust-toolchain.toml" },
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

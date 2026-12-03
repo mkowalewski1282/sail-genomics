@@ -309,8 +309,6 @@ name = "sail-genomics"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "polars" },
-    { name = "polars-bio" },
     { name = "pyarrow" },
     { name = "pysail" },
     { name = "pyspark", extra = ["connect"] },
@@ -318,20 +316,24 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "polars" },
+    { name = "polars-bio" },
     { name = "pytest" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "polars", specifier = ">=2.1,<2.2" },
-    { name = "polars-bio", specifier = "==0.37.*" },
     { name = "pyarrow", specifier = ">=24,<25" },
     { name = "pysail", specifier = "==0.7.*" },
     { name = "pyspark", extras = ["connect"], specifier = "==4.2.*" },
 ]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=9.1" }]
+dev = [
+    { name = "polars", specifier = ">=2.1,<2.2" },
+    { name = "polars-bio", specifier = "==0.37.*" },
+    { name = "pytest", specifier = ">=9.1" },
+]
 
 [[package]]
 name = "tqdm"

@@ -6,3 +6,7 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+
+# Rust build output and the native module built into the package directory
+/native/target/
+src/sail_genomics/*.so
