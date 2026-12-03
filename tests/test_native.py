@@ -103,3 +103,36 @@ def test_task_without_batches_returns_zero_row(parquet_dirs):
     a, b = parquet_dirs
     out = list(probe_partition(iter(()), query.request("overlap", a, b, result="checksum")))
     assert [batch.to_pylist() for batch in out] == [[{"rows": 0, "checksum": 0}]]
+
+
+SAIL_PROBE_SCHEMA = pa.schema([("contig", pa.string()), ("pos_start", pa.int32()), ("pos_end", pa.int32())])
+
+
+def test_task_plans_on_view_types(parquet_dirs):
+    """Sail sends Utf8 strings; the task plans the kernels on Utf8View (the result `take` then
+    copies 16-byte views, not string bytes)."""
+    a, b = parquet_dirs
+    probe = _native.Probe(query.request("overlap", a, b, result="count"), SAIL_PROBE_SCHEMA)
+    assert probe.probe_schema.field("contig").type == pa.string_view()
+    assert probe.probe_schema.field("pos_start").type == pa.int32()
+
+
+def test_stream_rows_are_utf8(parquet_dirs):
+    """Rows handed back to Sail keep the declared Spark schema: strings as Utf8."""
+    a, b = parquet_dirs
+    probe = _native.Probe(query.request("overlap", a, b), SAIL_PROBE_SCHEMA)
+    batch = pa.record_batch([pa.array(["chr1"], pa.string()), pa.array([0], pa.int32()), pa.array([10**9], pa.int32())],
+                            schema=SAIL_PROBE_SCHEMA)
+    out = [*probe.feed(batch), *probe.finish()]
+    assert out, "the fixture overlaps chr1"
+    for table in out:
+        assert table.schema.field("chrom_1").type == pa.string()
+        assert table.schema.field("chrom_2").type == pa.string()
+    assert query.ddl(_native.output_schema(query.request("overlap", a, b))).startswith("chrom_1 string")
+
+
+def test_large_utf8_still_rejected(parquet_dirs):
+    a, b = parquet_dirs
+    large = pa.schema([("contig", pa.large_string()), ("pos_start", pa.int32()), ("pos_end", pa.int32())])
+    with pytest.raises(ValueError, match="useLargeVarTypes"):
+        _native.Probe(query.request("overlap", a, b, result="count"), large)

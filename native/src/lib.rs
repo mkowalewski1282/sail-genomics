@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use arrow_pyarrow::PyArrowType;
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array};
-use datafusion::arrow::compute::BatchCoalescer;
+use datafusion::arrow::compute::{BatchCoalescer, cast};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::MemTable;
@@ -60,11 +60,45 @@ fn py_err(e: DataFusionError) -> PyErr {
 }
 
 /// The bio session of a task: one partition (the indexed input is read by one thread, as in
-/// a Ballista task), Parquet strings read as `Utf8` - the type Sail gives the probe batches with
-/// `useLargeVarTypes=false`, so both inputs of a kernel have the same schema.
+/// a Ballista task), Parquet strings read as `Utf8View` - the type the task casts Sail's `Utf8`
+/// probe slices to (`Task::feed`), so both inputs of a kernel have the same schema and the
+/// result columns are built from 16-byte views, not copied string bytes (as in Ballista).
 fn task_session() -> Arc<SessionContext> {
-    let config = read_view_types(bio_session_config(1), false).with_batch_size(KERNEL_BATCH_ROWS);
+    let config = read_view_types(bio_session_config(1), true).with_batch_size(KERNEL_BATCH_ROWS);
     Arc::new(SessionContext::new_with_bio(config))
+}
+
+/// `schema` with every `field` of `from` type as `to` (string representations: Utf8 <-> Utf8View).
+fn string_types(schema: &Schema, from: &DataType, to: &DataType) -> SchemaRef {
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|f| if f.data_type() == from { f.as_ref().clone().with_data_type(to.clone()) } else { f.as_ref().clone() })
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// The schema the kernels plan on: Sail's `Utf8` columns as `Utf8View`.
+fn view_schema(schema: &Schema) -> SchemaRef {
+    string_types(schema, &DataType::Utf8, &DataType::Utf8View)
+}
+
+/// The schema Sail gets back (the DDL of `mapInArrow`): `Utf8View` columns as `Utf8`.
+fn utf8_schema(schema: &Schema) -> SchemaRef {
+    string_types(schema, &DataType::Utf8View, &DataType::Utf8)
+}
+
+/// `batch` with its string columns cast to the representation `schema` has (no other change).
+fn cast_strings(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| {
+            if column.data_type() == field.data_type() { Ok(Arc::clone(column)) } else { Ok(cast(column, field.data_type())?) }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
 /// Large string types reach the module when the Spark session has
@@ -128,7 +162,7 @@ enum Output {
     /// The result rows, in the normalized schema (`normalized_columns`; renaming, no copy),
     /// coalesced to tables of `RESULT_BATCH_ROWS` rows (a copy of the batches smaller than half
     /// of it).
-    Rows(RenamedColumns, BatchCoalescer),
+    Rows(RenamedColumns, SchemaRef, BatchCoalescer),
     /// Result mode A: the row `{rows, checksum}` of the task as two `Int64` columns.
     ModeA,
 }
@@ -145,17 +179,19 @@ fn mode_a_schema() -> SchemaRef {
 
 impl Output {
     fn rows(renamed: RenamedColumns) -> Self {
-        let coalescer = BatchCoalescer::new(Arc::clone(renamed.schema()), RESULT_BATCH_ROWS)
+        // Sail gets the declared Spark types: the planned Utf8View columns back as Utf8.
+        let schema = utf8_schema(renamed.schema());
+        let coalescer = BatchCoalescer::new(Arc::clone(&schema), RESULT_BATCH_ROWS)
             .with_biggest_coalesce_batch_size(Some(RESULT_BATCH_ROWS / 2));
-        Output::Rows(renamed, coalescer)
+        Output::Rows(renamed, schema, coalescer)
     }
 
     /// The batches of the plan as the task returns them; `last`: the plan has ended (the
     /// coalesced rows still buffered are returned too).
     fn convert(&mut self, batches: Vec<RecordBatch>, last: bool) -> Result<Vec<RecordBatch>> {
-        if let Output::Rows(renamed, coalescer) = self {
+        if let Output::Rows(renamed, schema, coalescer) = self {
             for batch in &batches {
-                coalescer.push_batch(renamed.apply(batch)?)?;
+                coalescer.push_batch(cast_strings(&renamed.apply(batch)?, schema)?)?;
             }
             if last {
                 coalescer.finish_buffered_batch()?;
@@ -195,10 +231,13 @@ struct Task {
     /// The batches are relabelled with `probe_schema` (the same arrays, the same types, the
     /// leaf's nullability) instead of being compared with it: the final phase of merge.
     relabel: bool,
+    /// The plan was planned on `view_schema` of Sail's batches (`Task::plan`, the probe
+    /// operations): their `Utf8` columns are cast to `Utf8View`. Merge keeps Sail's types.
+    views: bool,
 }
 
 /// The schema of a task's batches when the task got none: the probe table's interval columns
-/// as its files give them (with view types off, as Sail sends them).
+/// as its files give them in the task session (strings as `Utf8View`, the planned type).
 async fn file_probe_schema(table: &TableRef, cols: &Cols) -> Result<SchemaRef> {
     let session = task_session();
     register_source(&session, table).await?;
@@ -210,7 +249,7 @@ async fn file_probe_schema(table: &TableRef, cols: &Cols) -> Result<SchemaRef> {
 impl Task {
     async fn plan(request: Request, schema: Option<SchemaRef>) -> Result<Self> {
         let schema = match schema {
-            Some(schema) => schema,
+            Some(schema) => view_schema(&schema),
             None => file_probe_schema(&request.probe, &request.cols).await?,
         };
         // The probe table is registered as an empty table of exactly Sail's schema, so the
@@ -229,7 +268,9 @@ impl Task {
         let state = session.state();
         let plan = plan_operation(&session, &state, &request.payload, &probe, &index).await?;
         let (plan, output) = with_result_mode(plan, request.op, request.mode, &request.cols)?;
-        Self::start(plan, probe.take_sender()?, output, &session, false)
+        let mut task = Self::start(plan, probe.take_sender()?, output, &session, false)?;
+        task.views = true;
+        Ok(task)
     }
 
     /// Executes the plan of a task (one partition) over its leaf.
@@ -240,7 +281,7 @@ impl Task {
         }
         let probe_schema = sender.schema();
         let stream = plan.execute(0, session.task_ctx())?;
-        Ok(Self { driver: Driver::new(sender, stream), output, probe_schema, relabel })
+        Ok(Self { driver: Driver::new(sender, stream), output, probe_schema, relabel, views: false })
     }
 
     /// Pushes one batch of the task through its plan, in slices of `KERNEL_BATCH_ROWS` rows.
@@ -249,6 +290,9 @@ impl Task {
             RecordBatch::try_new(Arc::clone(&self.probe_schema), batch.columns().to_vec()).map_err(|e| {
                 DataFusionError::Execution(format!("the input of the final merge phase does not fit {:?}: {e}", self.probe_schema))
             })?
+        } else if self.views && view_schema(&batch.schema()).fields() == self.probe_schema.fields() {
+            // Sail's Utf8 strings as the planned Utf8View (views over Sail's buffers).
+            cast_strings(&batch, &self.probe_schema)?
         } else if batch.schema().fields() != self.probe_schema.fields() {
             return Err(DataFusionError::Execution(format!(
                 "a batch of schema {:?} in a task planned for {:?}",
@@ -338,6 +382,14 @@ impl Probe {
     }
 
     /// Pushes one batch of the task through the kernel; the result batches produced meanwhile.
+    /// The schema the task planned the kernels on (diagnostics and tests).
+    #[getter]
+    fn probe_schema(&self) -> PyResult<PyArrowType<Schema>> {
+        let task = self.task.lock().map_err(|_| PyRuntimeError::new_err("task lock poisoned"))?;
+        let task = task.as_ref().ok_or_else(|| PyRuntimeError::new_err("the task has finished"))?;
+        Ok(PyArrowType(task.probe_schema.as_ref().clone()))
+    }
+
     fn feed(&self, py: Python<'_>, batch: PyArrowType<RecordBatch>) -> PyResult<Vec<PyArrowType<RecordBatch>>> {
         feed_task(py, &self.task, batch.0)
     }
@@ -417,6 +469,14 @@ impl MergePhase {
     }
 
     /// Pushes one batch of the task through its phase; the batches produced meanwhile.
+    /// The schema the task planned the kernels on (diagnostics and tests).
+    #[getter]
+    fn probe_schema(&self) -> PyResult<PyArrowType<Schema>> {
+        let task = self.task.lock().map_err(|_| PyRuntimeError::new_err("task lock poisoned"))?;
+        let task = task.as_ref().ok_or_else(|| PyRuntimeError::new_err("the task has finished"))?;
+        Ok(PyArrowType(task.probe_schema.as_ref().clone()))
+    }
+
     fn feed(&self, py: Python<'_>, batch: PyArrowType<RecordBatch>) -> PyResult<Vec<PyArrowType<RecordBatch>>> {
         feed_task(py, &self.task, batch.0)
     }
@@ -479,7 +539,7 @@ fn output_schema(py: Python<'_>, request: &Bound<'_, PyDict>) -> PyResult<PyArro
                 let schema = result_schema(&task_session(), &request.payload).await?;
                 let columns = normalized_columns(request.op, &request.cols);
                 let pairs = columns.0.iter().map(|(from, to)| (from.as_str(), to.as_str()));
-                Ok::<_, DataFusionError>(RenamedColumns::try_new(&schema, pairs)?.schema().as_ref().clone())
+                Ok::<_, DataFusionError>(utf8_schema(RenamedColumns::try_new(&schema, pairs)?.schema()).as_ref().clone())
             })
         })
         .map_err(py_err)?;
