@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use arrow_pyarrow::PyArrowType;
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array};
+use datafusion::arrow::compute::BatchCoalescer;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::MemTable;
@@ -42,8 +43,17 @@ use genomics_interval_kernels::{Cols, DistOp, TableRef};
 use crate::feed::{Driver, FeedExec, FeedSender, block_on};
 use crate::request::Request;
 
-/// Rows per result batch, as Sail's execution batch size (`SAIL_EXECUTION__BATCH_SIZE`).
-const BATCH_ROWS: usize = 65_536;
+/// Rows of the input batches of the kernels: DataFusion's default batch size, the one
+/// ballista-genomics runs the same kernels with. A batch from Sail (`SAIL_EXECUTION__BATCH_SIZE`,
+/// 65,536 rows) is pushed through the plan in slices of this many rows (no copy): the kernels
+/// produce the result of one input batch at once, and with a large result per probe row (overlap
+/// of ex-rna with ex-anno: about 31) a whole Sail batch gave every task millions of result rows
+/// at a time.
+const KERNEL_BATCH_ROWS: usize = 8_192;
+/// Rows of the result tables a task returns in mode `rows`: Sail's batch size. Smaller result
+/// batches are coalesced up to it (Sail does not coalesce the batches of a map function, and
+/// every table costs Spark Connect a message); a batch of at least half of it passes as it is.
+const RESULT_BATCH_ROWS: usize = 65_536;
 
 fn py_err(e: DataFusionError) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
@@ -53,7 +63,7 @@ fn py_err(e: DataFusionError) -> PyErr {
 /// a Ballista task), Parquet strings read as `Utf8` - the type Sail gives the probe batches with
 /// `useLargeVarTypes=false`, so both inputs of a kernel have the same schema.
 fn task_session() -> Arc<SessionContext> {
-    let config = read_view_types(bio_session_config(1), false).with_batch_size(BATCH_ROWS);
+    let config = read_view_types(bio_session_config(1), false).with_batch_size(KERNEL_BATCH_ROWS);
     Arc::new(SessionContext::new_with_bio(config))
 }
 
@@ -115,8 +125,10 @@ impl ProbeSource for SailProbe {
 enum Output {
     /// The batches of the plan as they are (the partial results of merge's first phase).
     Raw,
-    /// The result rows, in the normalized schema (`normalized_columns`; renaming, no copy).
-    Rows(RenamedColumns),
+    /// The result rows, in the normalized schema (`normalized_columns`; renaming, no copy),
+    /// coalesced to tables of `RESULT_BATCH_ROWS` rows (a copy of the batches smaller than half
+    /// of it).
+    Rows(RenamedColumns, BatchCoalescer),
     /// Result mode A: the row `{rows, checksum}` of the task as two `Int64` columns.
     ModeA,
 }
@@ -132,12 +144,33 @@ fn mode_a_schema() -> SchemaRef {
 }
 
 impl Output {
-    fn convert(&self, batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+    fn rows(renamed: RenamedColumns) -> Self {
+        let coalescer = BatchCoalescer::new(Arc::clone(renamed.schema()), RESULT_BATCH_ROWS)
+            .with_biggest_coalesce_batch_size(Some(RESULT_BATCH_ROWS / 2));
+        Output::Rows(renamed, coalescer)
+    }
+
+    /// The batches of the plan as the task returns them; `last`: the plan has ended (the
+    /// coalesced rows still buffered are returned too).
+    fn convert(&mut self, batches: Vec<RecordBatch>, last: bool) -> Result<Vec<RecordBatch>> {
+        if let Output::Rows(renamed, coalescer) = self {
+            for batch in &batches {
+                coalescer.push_batch(renamed.apply(batch)?)?;
+            }
+            if last {
+                coalescer.finish_buffered_batch()?;
+            }
+            let mut out = Vec::new();
+            while let Some(batch) = coalescer.next_completed_batch() {
+                out.push(batch);
+            }
+            return Ok(out);
+        }
         batches
             .iter()
             .map(|batch| match self {
                 Output::Raw => Ok(batch.clone()),
-                Output::Rows(renamed) => renamed.apply(batch),
+                Output::Rows(..) => unreachable!("handled above"),
                 Output::ModeA => {
                     let rows = batch.column(0).as_primitive::<UInt64Type>();
                     let checksum = batch.column(1).as_primitive::<UInt64Type>();
@@ -210,7 +243,7 @@ impl Task {
         Ok(Self { driver: Driver::new(sender, stream), output, probe_schema, relabel })
     }
 
-    /// Pushes one batch of the task through its plan.
+    /// Pushes one batch of the task through its plan, in slices of `KERNEL_BATCH_ROWS` rows.
     fn feed(&mut self, batch: RecordBatch) -> Result<Vec<RecordBatch>> {
         let batch = if self.relabel {
             RecordBatch::try_new(Arc::clone(&self.probe_schema), batch.columns().to_vec()).map_err(|e| {
@@ -225,13 +258,20 @@ impl Task {
         } else {
             batch
         };
-        let batches = block_on(self.driver.feed(batch))?;
-        self.output.convert(batches)
+        let mut out = Vec::new();
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let len = KERNEL_BATCH_ROWS.min(batch.num_rows() - offset);
+            let produced = block_on(self.driver.feed(batch.slice(offset, len)))?;
+            out.extend(self.output.convert(produced, false)?);
+            offset += len;
+        }
+        Ok(out)
     }
 
     fn finish(mut self) -> Result<Vec<RecordBatch>> {
         let batches = block_on(self.driver.finish())?;
-        self.output.convert(batches)
+        self.output.convert(batches, true)
     }
 }
 
@@ -243,7 +283,7 @@ fn with_result_mode(plan: Arc<dyn ExecutionPlan>, op: DistOp, mode: ResultMode, 
     } else {
         let pairs = columns.0.iter().map(|(from, to)| (from.as_str(), to.as_str()));
         let renamed = RenamedColumns::try_new(&plan.schema(), pairs)?;
-        (plan, Output::Rows(renamed))
+        (plan, Output::rows(renamed))
     })
 }
 

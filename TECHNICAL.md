@@ -76,11 +76,16 @@ task may sort its runs there (it buffers them in spawned tasks; there is one fin
 blocking pool does the file reads of the index build. The P tasks compute at the same time (a
 test times the `feed` calls of four tasks on four threads and finds them overlapping).
 
-A `feed` returns every result batch the kernel produced from its input batch before the task
-yields them to Sail, so a task holds the result of one input batch (65,536 probe rows) at a time:
-with a large fan-out (overlap of ex-rna with ex-anno has about 31 result rows per probe row) that
-is tens of MB per task in mode `rows`; in mode A the batches are counted and dropped inside the
-plan.
+Sail's batches have 65,536 rows (`SAIL_EXECUTION__BATCH_SIZE`); `feed` pushes them through the
+plan in slices of 8,192 rows (`KERNEL_BATCH_ROWS`, DataFusion's default batch size and the one
+ballista-genomics runs the kernels with; a slice is a view of the batch, no copy). The kernels
+produce the result of an input batch at once, so the slice bounds the memory of a task: with a
+large result per probe row (overlap of ex-rna with ex-anno has about 31) a whole Sail batch gave
+every task about 2 million result rows at a time, and in mode `checksum` the codes of all of them
+(measured at P = 8, a server with 8 tasks: an overlap query added about 2 GB to the server's
+memory in mode `checksum` and 0.65 GB in mode `count`; with the slices 0.35-0.5 GB and 0.1-0.2 GB,
+in the same time). A `feed` returns the result batches of all slices of its Sail batch; in
+mode A they are counted and dropped inside the plan.
 
 ### Planning a task on Sail's schema
 
@@ -143,9 +148,11 @@ the kernels' `merge_schema` (non-nullable, the same arrays; a null is an error).
 | `count`, `checksum` (mode A) | one row `{rows, checksum}` (the kernels' `ResultSinkExec`); merge: one row, from its final task | `mode_a_totals`: rows added up, checksums added modulo 2^64 |
 
 Spark has no unsigned type: the u64 checksum travels bit for bit as an `Int64` and is read back as
-u64 by the client; in mode `count` it is 0. The module's batch size is 65,536 rows (as
-`SAIL_EXECUTION__BATCH_SIZE`); a test receives a result of more than 100,000 rows as tables with
-a median of at least 8,192 rows.
+u64 by the client; in mode `count` it is 0. In mode `rows` the result batches are coalesced to
+tables of 65,536 rows (`RESULT_BATCH_ROWS`, Sail's batch size; a batch of at least half of it
+passes as it is): Sail does not coalesce the batches of a map function, and every table costs
+Spark Connect a message. A test receives a result of more than 100,000 rows as tables with a
+median of at least 8,192 rows.
 
 ## Copy audit
 
@@ -158,12 +165,13 @@ described from Sail's documented behaviour and were not measured here.
 | Parquet files → Sail batches | decoding | reading the files | - |
 | Sail batches → the task function (Python) | Sail converts view strings (`Utf8View`) to `string` - a copy of the chromosome column; the other columns are handed to Python through Arrow's C interface | Sail converts view types before map functions (pysail's own tests); this cannot be avoided without changing Sail | not measured here |
 | task function → module (`PyArrowType<RecordBatch>`) | no copy | Arrow C Data Interface import | yes: the first buffer addresses are the same in pyarrow and in the module |
-| module → kernel (`FeedExec`) | no copy | the batch moves through the channel | by construction |
+| module → kernel (`FeedExec`) | no copy | the batch moves through the channel in slices of 8,192 rows (views of the batch) | by construction |
 | schema check, relabelling of merge's final input | no copy | fields compared; a new schema over the same arrays | by construction |
 | index build | a copy of the indexed input into the index (COITrees and the indexed batch) | inherent: once per query, in the first task | - |
 | inside the kernels | as in ballista-genomics (its TECHNICAL.md, copy audit, the `kernels/` rows): e.g. overlap evaluates the interval bounds and hashes the keys of every probe batch, nearest copies the probe starts and ends per batch, mode `checksum` computes per-row codes | the same kernels | - |
 | kernel → result batches | new arrays for the columns of the result, except coverage, which returns the probe columns as they are with a new coverage column | the result columns are new data (rows taken from both inputs) | - |
 | renaming to the normalized schema | no copy | a new schema over the same arrays (`RenamedColumns`) | by construction |
+| mode `rows`: coalescing to 65,536-row tables | a copy of the result batches smaller than 32,768 rows; larger ones pass | fewer, larger tables to Spark Connect | - |
 | merge: phase 1 | the kernel collects and sorts each chromosome of the task's part; its partial results are new data | inherent to the kernel | - |
 | merge: `coalesce(1)` | the partial results move from the P tasks to the final task: a stage boundary of Sail, whose transfer mechanism is not examined here | inherent to the two phases | not measured here |
 | merge: sort in the final task | a copy of the partial results | inherent to the algorithm (the seams are found in sorted order) | - |
@@ -200,7 +208,8 @@ Both engines run the same kernels from the same commit; what differs around them
 
 | | sail-genomics | ballista-genomics |
 |---|---|---|
-| batch size of the kernels | 65,536 rows: Sail's batches (`SAIL_EXECUTION__BATCH_SIZE`), the module's session (results, the read of the indexed input) | DataFusion's default, 8,192 rows |
+| batch size of the kernels | 8,192 rows (slices of Sail's 65,536-row batches; the module's session) | 8,192 rows (DataFusion's default) |
+| result tables in mode `rows` / stream | coalesced to 65,536 rows | the kernels' batches as they come |
 | chromosome strings | `Utf8` (Sail converts view types before map functions) | `Utf8View` (DataFusion's default) |
 | parts of the probe input | Sail's split of whole files by bytes (see "Limitations") | P equal row ranges |
 | P = 1 | one task | two partitions on one executor (the binaries need at least two) |
