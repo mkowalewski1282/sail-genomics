@@ -34,11 +34,14 @@ def merge_partition(batches: Iterator[pa.RecordBatch], phase: str, cols: list[st
     `stream`: the client's receiver in result mode stream (the final phase only)."""
     from sail_genomics import _native
 
+    # `stream` only when given: a module without result mode stream (the old binaries of an A/B
+    # gate run with this package) does not take the argument.
+    receiver = {} if stream is None else {"stream": stream}
     task = None
     for batch in batches:
         if task is None:
-            task = _native.MergePhase(phase, cols, min_dist, strict, result, batch.schema, stream)
+            task = _native.MergePhase(phase, cols, min_dist, strict, result, batch.schema, **receiver)
         yield from task.feed(batch)
     if task is None:
-        task = _native.MergePhase(phase, cols, min_dist, strict, result, None, stream)
+        task = _native.MergePhase(phase, cols, min_dist, strict, result, None, **receiver)
     yield from task.finish()
