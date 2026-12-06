@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 # The kernels, the index and the planning of the operations - the same code ballista-genomics
 # runs. Pinned by rev; a local checkout only through `cargo --config` with a `[patch]` (README of
 # genomics-interval-kernels), never through a committed file.
-genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "c50977d7f8a6cda9bba4ff02c6ce4e503d059c16" }
+genomics-interval-kernels = { git = "https://github.com/mkowalewski1282/genomics-interval-kernels", rev = "01f715acd4c366f2a320b489d428d204f6598458", features = ["flight"] }
 datafusion = "=55.2.0"
 # Batches cross between pyarrow and arrow-rs through the C Data Interface (no copy); the arrow
 # version of DataFusion 55.2. The crate itself rather than the `pyarrow` feature of `arrow`: with

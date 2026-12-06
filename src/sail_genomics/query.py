@@ -16,7 +16,13 @@ in polars-bio); for nearest, coverage and subtract df1 (df2 is indexed). The res
 those of the normalized schema (`sail_genomics.schema.OUTPUT_COLUMNS`); `_1` is always df1.
 
 Result modes (`result`): `rows` - the result rows; `count` and `checksum` (result mode A) - one
-row `{rows, checksum}` per task, the result stays in the tasks (`mode_a_totals` adds them up).
+row `{rows, checksum}` per task, the result stays in the tasks (`mode_a_totals` adds them up);
+`stream` - every task sends its result batches over Arrow Flight to the client's receiver
+(`stream=(url, token)`: `grpc://host:port` and the run's u64 token; the transport of
+genomics-interval-kernels, as ballista-genomics) while it computes, and returns one row
+`{rows, checksum = 0}` with the rows it sent. Mode stream bypasses Spark Connect for the result:
+Sail 0.7.3 delivers a result through its driver at about 2 million rows per second and without
+flow control (sail-genomics TECHNICAL.md).
 
 Every query gets a fresh 128-bit identifier (`query_id`), the key of its index in the server
 process."""
@@ -31,7 +37,7 @@ import pyarrow as pa
 from sail_genomics.schema import DEFAULT_INPUT_COLUMNS, OUTPUT_COLUMNS, UNARY_OPS
 
 #: Result modes of `build_query`.
-RESULTS = ("rows", "count", "checksum")
+RESULTS = ("rows", "count", "checksum", "stream")
 #: Indexed side of overlap.
 OVERLAP_SIDES = ("smaller", "right")
 
@@ -52,7 +58,8 @@ def ddl(schema: pa.Schema) -> str:
 
 
 def request(op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS, *,
-            result: str = "rows", overlap_side: str = "smaller", params: dict | None = None) -> dict:
+            result: str = "rows", overlap_side: str = "smaller", params: dict | None = None,
+            stream: tuple[str, int] | None = None) -> dict:
     """The request of a query (native/src/request.rs), checked, with the probe input chosen
     (`probe`: for overlap by `overlap_side` and the Parquet footers, otherwise df1)."""
     if op not in OUTPUT_COLUMNS:
@@ -63,6 +70,8 @@ def request(op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPU
         raise ValueError(f"result must be one of {RESULTS}, got {result!r}")
     if overlap_side not in OVERLAP_SIDES:
         raise ValueError(f"overlap_side must be one of {OVERLAP_SIDES}, got {overlap_side!r}")
+    if (result == "stream") != (stream is not None):
+        raise ValueError("result='stream' requires stream=(url, token), and stream is given only with it")
     if op == "merge" and (params or {}).get("min_dist", 0) < 0:
         raise ValueError(f"merge: min_dist must be >= 0, got {params['min_dist']}")
     req = {
@@ -74,6 +83,9 @@ def request(op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPU
         "overlap_side": overlap_side,
         "result": result,
     }
+    if stream is not None:
+        url, token = stream
+        req["stream"] = {"url": str(url), "token": int(token)}
     if right is not None:
         req["right"] = {"name": "df2", "path": os.fspath(right)}
     req["probe"] = "df1"
@@ -91,7 +103,8 @@ def probe_path(req: dict) -> str:
 
 
 def build_query(spark, op: str, left, right=None, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS, *,
-                result: str = "rows", overlap_side: str = "smaller", params: dict | None = None):
+                result: str = "rows", overlap_side: str = "smaller", params: dict | None = None,
+                stream: tuple[str, int] | None = None):
     """A query (a lazy DataFrame) of an operation on Parquet inputs (a file or a directory of
     files). Sets `spark.sql.execution.arrow.useLargeVarTypes=false` in the session.
 
@@ -107,8 +120,8 @@ def build_query(spark, op: str, left, right=None, cols: tuple[str, str, str] = D
     if op == "merge":
         if right is not None:
             raise ValueError("merge requires one table")
-        return merge_query(spark, left, cols, result=result, params=params)
-    req = request(op, left, right, cols, result=result, overlap_side=overlap_side, params=params)
+        return merge_query(spark, left, cols, result=result, params=params, stream=stream)
+    req = request(op, left, right, cols, result=result, overlap_side=overlap_side, params=params, stream=stream)
     schema = ddl(_native.output_schema(req))
     spark.conf.set(LARGE_VAR_TYPES, "false")
 
@@ -121,7 +134,7 @@ def build_query(spark, op: str, left, right=None, cols: tuple[str, str, str] = D
 
 
 def merge_query(spark, left, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS, *, result: str = "rows",
-                params: dict | None = None, wrap=None):
+                params: dict | None = None, wrap=None, stream: tuple[str, int] | None = None):
     """Merge in two phases (`build_query(spark, "merge", ...)`):
 
         read.parquet(left).select(cols)
@@ -134,7 +147,8 @@ def merge_query(spark, left, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS,
     function of a phase (`"partial"` or `"final"`) - for diagnostics."""
     from sail_genomics import _native
 
-    req = request("merge", left, None, cols, result=result, params=params)
+    req = request("merge", left, None, cols, result=result, params=params, stream=stream)
+    receiver = req.get("stream")
     min_dist = int(req["params"].get("min_dist", 0))
     strict = bool(req["params"].get("strict", True))
     c, s, e = cols
@@ -150,7 +164,7 @@ def merge_query(spark, left, cols: tuple[str, str, str] = DEFAULT_INPUT_COLUMNS,
     def final(batches):
         from sail_genomics.udf import merge_partition
 
-        yield from merge_partition(batches, "final", list(cols), min_dist, strict, result)
+        yield from merge_partition(batches, "final", list(cols), min_dist, strict, result, receiver)
 
     if wrap is not None:
         partial, final = wrap("partial", partial), wrap("final", final)

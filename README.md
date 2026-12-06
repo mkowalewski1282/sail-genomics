@@ -27,7 +27,8 @@ client (PySpark Connect)                      Sail server (one process, P task t
                                                 │    from its files; the others wait)
                                                 └─ IndexedProbeExec over the task's batches
                                                     → result batches / one row of result mode A
-  receives: mode A - one row {rows, checksum} per task; rows - Arrow tables over Spark Connect
+  receives: mode A - one row {rows, checksum} per task; rows - Arrow tables over Spark Connect;
+  stream - the batches over Arrow Flight  ◄────── every task sends its result (do_put)
 ```
 
 There is no grouping or exchange by chromosome: Sail splits the probe input (whole files) into P
@@ -117,7 +118,7 @@ Output (row order fixed by `orderBy`):
 ```
 
 `build_query(spark, op, left, right=None, cols=("contig", "pos_start", "pos_end"), *,
-result="rows", overlap_side="smaller", params=None)` returns a lazy DataFrame. `op` is one of
+result="rows", overlap_side="smaller", params=None, stream=None)` returns a lazy DataFrame. `op` is one of
 `overlap`, `nearest`, `coverage`, `merge`, `subtract` (`merge` takes one table, the others two);
 the inputs are Parquet files or directories of them, 0-based half-open intervals.
 
@@ -126,6 +127,12 @@ the inputs are Parquet files or directories of them, 0-based half-open intervals
 - `result="count"` or `"checksum"` (result mode A): the result stays in the tasks; every task
   returns one row `{rows, checksum}` and `mode_a_totals` adds them up (the checksum is
   row-order independent, the definition of genomics-interval-kernels; 0 in mode `count`).
+- `result="stream"` with `stream=(url, token)` (`grpc://host:port` of an Arrow Flight receiver
+  in the client and the run's u64 token): every task sends its result batches to the receiver
+  while it computes, with the transport of genomics-interval-kernels (the one ballista-genomics
+  uses: one `do_put` per task, HTTP/2 flow control, an end marker), and returns one row
+  `{rows, checksum = 0}` with the rows it sent. The rows bypass Spark Connect, which in Sail 0.7.3
+  delivers about 2 million rows per second without flow control (TECHNICAL.md).
 - `params`: `strict` (default true: 0-based half-open), nearest's `k` (1), `include_overlaps`
   (true), `compute_distance` (true), coverage's `coverage` (true), merge's `min_dist` (0, must
   not be negative).

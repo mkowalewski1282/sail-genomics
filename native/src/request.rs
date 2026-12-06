@@ -9,18 +9,24 @@
 //!  "params": {"strict", "k", "include_overlaps", "compute_distance", "coverage", "min_dist"},
 //!  "overlap_side": "smaller" | "right",
 //!  "probe": "df1" | "df2" (the input the client reads as the probe input; df1 if left out),
-//!  "result": "rows" | "count" | "checksum"}
+//!  "result": "rows" | "count" | "checksum" | "stream",
+//!  "stream": {"url": "grpc://<host>:<port>", "token": int (u64)} (with "stream" only)}
 //! ```
 //!
 //! The operation's parameters follow the scenarios of ballista-genomics (`scenario.rs`): overlap
 //! of df1 with df2; nearest and coverage with df2 indexed (the vendored providers' `left`) and
 //! df1 probed; subtract of df2 from df1 (df2 indexed); merge of df1. Every parameter left out of
 //! `params` takes the value those scenarios use.
+//!
+//! Result mode `stream`: every task sends its result batches over Arrow Flight to the client's
+//! receiver at `stream.url` (the transport of genomics-interval-kernels, `flight_stream`), with
+//! the run's `token`, and returns one row `{rows, checksum}` to Sail.
 
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use genomics_interval_kernels::flight_stream::{STREAM_URL_SCHEME, StreamEndpoint};
 use genomics_interval_kernels::types::{OverlapSide, ResultMode};
 use genomics_interval_kernels::{Cols, DistOp, DistPayload, TableRef};
 
@@ -35,6 +41,8 @@ pub struct Request {
     /// The table the client reads as the probe input; the tasks plan on Sail's batches of it.
     pub probe: TableRef,
     pub mode: ResultMode,
+    /// The client's receiver in result mode stream (`None` in the other modes).
+    pub stream: Option<StreamEndpoint>,
 }
 
 fn item<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
@@ -62,13 +70,36 @@ fn table(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<TableRef> {
     Ok(TableRef::new(name, path))
 }
 
-/// The result mode named `result` (`rows`, `count` or `checksum`).
+/// The result mode named `result` (`rows`, `count`, `checksum` or `stream`).
 pub fn result_mode(result: &str) -> PyResult<ResultMode> {
     match result {
         "rows" => Ok(ResultMode::Full),
         "count" => Ok(ResultMode::Count),
         "checksum" => Ok(ResultMode::Checksum),
-        other => Err(PyValueError::new_err(format!("result {other:?} is not rows|count|checksum"))),
+        "stream" => Ok(ResultMode::Stream),
+        other => Err(PyValueError::new_err(format!("result {other:?} is not rows|count|checksum|stream"))),
+    }
+}
+
+/// The receiver of result mode stream from `stream` (`{"url", "token"}`): required with
+/// `ResultMode::Stream`, refused with the other modes.
+pub fn stream_endpoint(mode: ResultMode, stream: Option<&Bound<'_, PyAny>>) -> PyResult<Option<StreamEndpoint>> {
+    let stream = stream.filter(|s| !s.is_none());
+    match (mode, stream) {
+        (ResultMode::Stream, Some(stream)) => {
+            let stream = stream
+                .cast::<PyDict>()
+                .map_err(|_| PyValueError::new_err("request: \"stream\" must be a dict {url, token}"))?;
+            let url: String = item(stream, "url")?.extract()?;
+            if !url.starts_with(STREAM_URL_SCHEME) {
+                return Err(PyValueError::new_err(format!("request: stream url {url:?} is not {STREAM_URL_SCHEME}<host>:<port>")));
+            }
+            let token: u64 = item(stream, "token")?.extract()?;
+            Ok(Some(StreamEndpoint { url, token }))
+        }
+        (ResultMode::Stream, None) => Err(PyValueError::new_err("result stream requires \"stream\": {url, token}")),
+        (_, Some(_)) => Err(PyValueError::new_err("\"stream\" is given only with result stream")),
+        (_, None) => Ok(None),
     }
 }
 
@@ -95,6 +126,7 @@ impl Request {
             other => return Err(PyValueError::new_err(format!("request: overlap_side {other:?} is not smaller|right"))),
         };
         let mode = result_mode(&param(Some(dict), "result", "rows".to_string())?)?;
+        let stream = stream_endpoint(mode, dict.get_item("stream")?.as_ref())?;
         let df1 = table(dict, "left")?;
         let df2 = match op {
             DistOp::Merge => None,
@@ -146,6 +178,6 @@ impl Request {
                 }
             }
         };
-        Ok(Self { op, query_id, payload, cols, overlap_side, probe, mode })
+        Ok(Self { op, query_id, payload, cols, overlap_side, probe, mode, stream })
     }
 }

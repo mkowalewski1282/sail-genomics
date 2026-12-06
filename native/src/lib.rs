@@ -14,6 +14,7 @@ mod build_info;
 mod feed;
 mod request;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow_pyarrow::PyArrowType;
@@ -24,6 +25,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Typ
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::prelude::SessionContext;
@@ -32,9 +34,11 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use genomics_interval_kernels::datafusion_bio_function_ranges::BioSessionExt;
+use genomics_interval_kernels::flight_stream::StreamEndpoint;
 use genomics_interval_kernels::indexed_probe::index_builds_in_process;
 use genomics_interval_kernels::plan::{IndexParams, ProbeSource, plan_operation, result_schema};
 use genomics_interval_kernels::result_sink::{RenamedColumns, ResultSinkExec, normalized_columns};
+use genomics_interval_kernels::result_stream::ResultStreamExec;
 use genomics_interval_kernels::session::{bio_session_config, read_view_types, register_source};
 use genomics_interval_kernels::two_phase_merge::{FinalMergeExec, PartialMergeExec, merge_ordering, merge_schema};
 use genomics_interval_kernels::types::{IndexMode, OverlapSide, ResultMode};
@@ -129,7 +133,9 @@ enum Output {
     /// coalesced to tables of `RESULT_BATCH_ROWS` rows (a copy of the batches smaller than half
     /// of it).
     Rows(RenamedColumns, BatchCoalescer),
-    /// Result mode A: the row `{rows, checksum}` of the task as two `Int64` columns.
+    /// Result mode A and result mode stream: the row `{rows, checksum}` of the task as two
+    /// `Int64` columns (in mode stream `rows` counts the rows sent to the client's receiver and
+    /// `checksum` is 0).
     ModeA,
 }
 
@@ -186,6 +192,11 @@ impl Output {
     }
 }
 
+/// The number of the next task in this process: the task id of a task's `TaskContext`
+/// (`sail-genomics/<n>`), which `ResultStreamExec` puts into the id of the task's stream, so every
+/// stream of a run is distinct (the receiver refuses a repeated id; the token tells runs apart).
+static NEXT_TASK: AtomicU64 = AtomicU64::new(0);
+
 /// The executed plan of one task.
 struct Task {
     driver: Driver,
@@ -228,7 +239,7 @@ impl Task {
         };
         let state = session.state();
         let plan = plan_operation(&session, &state, &request.payload, &probe, &index).await?;
-        let (plan, output) = with_result_mode(plan, request.op, request.mode, &request.cols)?;
+        let (plan, output) = with_result_mode(plan, request.op, request.mode, &request.cols, request.stream.as_ref())?;
         Self::start(plan, probe.take_sender()?, output, &session, false)
     }
 
@@ -239,7 +250,9 @@ impl Task {
             return Err(DataFusionError::Internal(format!("the plan of a task has {partitions} partitions")));
         }
         let probe_schema = sender.schema();
-        let stream = plan.execute(0, session.task_ctx())?;
+        let task_id = format!("sail-genomics/{}", NEXT_TASK.fetch_add(1, Ordering::Relaxed));
+        let context = Arc::new(TaskContext::from(&session.state()).with_task_id(task_id));
+        let stream = plan.execute(0, context)?;
         Ok(Self { driver: Driver::new(sender, stream), output, probe_schema, relabel })
     }
 
@@ -275,11 +288,23 @@ impl Task {
     }
 }
 
-/// `plan` with the result of `mode` on top: the sink of result mode A, or the normalized columns.
-fn with_result_mode(plan: Arc<dyn ExecutionPlan>, op: DistOp, mode: ResultMode, cols: &Cols) -> Result<(Arc<dyn ExecutionPlan>, Output)> {
+/// `plan` with the result of `mode` on top: the sink of result mode A, the sender of result mode
+/// stream (`ResultStreamExec`: the batches as the plan emits them, normalized columns, not
+/// coalesced - as ballista-genomics sends them), or the normalized columns.
+fn with_result_mode(
+    plan: Arc<dyn ExecutionPlan>,
+    op: DistOp,
+    mode: ResultMode,
+    cols: &Cols,
+    stream: Option<&StreamEndpoint>,
+) -> Result<(Arc<dyn ExecutionPlan>, Output)> {
     let columns = normalized_columns(op, cols);
     Ok(if mode.is_mode_a() {
         (Arc::new(ResultSinkExec::try_new(plan, op, mode, columns)?), Output::ModeA)
+    } else if mode == ResultMode::Stream {
+        let endpoint = stream
+            .ok_or_else(|| DataFusionError::Plan("result mode stream without the client's endpoint".into()))?;
+        (Arc::new(ResultStreamExec::try_new(plan, op, columns, endpoint.clone())?), Output::ModeA)
     } else {
         let pairs = columns.0.iter().map(|(from, to)| (from.as_str(), to.as_str()));
         let renamed = RenamedColumns::try_new(&plan.schema(), pairs)?;
@@ -366,7 +391,7 @@ struct MergePhase {
 #[pymethods]
 impl MergePhase {
     #[new]
-    #[pyo3(signature = (phase, cols, min_dist, strict, result, input_schema=None))]
+    #[pyo3(signature = (phase, cols, min_dist, strict, result, input_schema=None, stream=None))]
     fn new(
         py: Python<'_>,
         phase: &str,
@@ -375,6 +400,7 @@ impl MergePhase {
         strict: bool,
         result: &str,
         input_schema: Option<PyArrowType<Schema>>,
+        stream: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let [c, s, e]: [String; 3] = cols
             .try_into()
@@ -384,6 +410,10 @@ impl MergePhase {
             return Err(PyValueError::new_err(format!("merge: min_dist must be >= 0, got {min_dist}")));
         }
         let mode = request::result_mode(result)?;
+        let stream = request::stream_endpoint(mode, stream.as_ref())?;
+        if stream.is_some() && phase != "final" {
+            return Err(PyValueError::new_err("merge: only the final phase sends its result (stream)"));
+        }
         let input_schema = input_schema.map(|s| Arc::new(s.0));
         if let Some(schema) = &input_schema {
             check_var_types(schema)?;
@@ -407,7 +437,7 @@ impl MergePhase {
                 let ordering = merge_ordering(&leaf.schema());
                 let sorted = Arc::new(SortExec::new(ordering, leaf));
                 let plan = Arc::new(FinalMergeExec::try_new(sorted, cols.clone(), min_dist, strict)?);
-                let (plan, output) = with_result_mode(plan, DistOp::Merge, mode, &cols)?;
+                let (plan, output) = with_result_mode(plan, DistOp::Merge, mode, &cols, stream.as_ref())?;
                 Task::start(plan, sender, output, &task_session(), true)
             }),
             other => return Err(PyValueError::new_err(format!("merge: phase {other:?} is not partial|final"))),
@@ -470,7 +500,7 @@ fn index_builds() -> u64 {
 #[pyfunction]
 fn output_schema(py: Python<'_>, request: &Bound<'_, PyDict>) -> PyResult<PyArrowType<Schema>> {
     let request = Request::parse(request)?;
-    if request.mode.is_mode_a() {
+    if request.mode.returns_summary() {
         return Ok(PyArrowType(mode_a_schema().as_ref().clone()));
     }
     let schema = py

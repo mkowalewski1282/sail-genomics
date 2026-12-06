@@ -17,7 +17,9 @@ client (PySpark Connect)                      Sail server (one process, P task t
                                                 │    from its files; the others wait)
                                                 └─ IndexedProbeExec over the task's batches
                                                     → result batches / one row of result mode A
-  receives: mode A - P rows {rows, checksum}; rows - Arrow tables over Spark Connect
+  receives: mode A - P rows {rows, checksum}; rows - Arrow tables over Spark Connect;
+  stream - the batches over Arrow Flight  ◄────── every task: ResultStreamExec → do_put
+           (receiver in the client process), and P rows {rows, checksum = 0} over Spark Connect
 ```
 
 The client (`query.build_query`) builds `spark.read.parquet(probe input).select(cols)
@@ -146,6 +148,7 @@ the kernels' `merge_schema` (non-nullable, the same arrays; a null is an error).
 |---|---|---|
 | `rows` | the result batches, columns renamed to the normalized schema (`normalized_columns`) | `toArrow()`, or `stream_tables(df)`: Arrow tables while the tasks compute |
 | `count`, `checksum` (mode A) | one row `{rows, checksum}` (the kernels' `ResultSinkExec`); merge: one row, from its final task | `mode_a_totals`: rows added up, checksums added modulo 2^64 |
+| `stream` (`stream=(url, token)`) | sends its result batches over Arrow Flight to the client's receiver while it computes (the kernels' `ResultStreamExec`, feature `flight`), then one row `{rows, checksum = 0}` with the rows it sent; merge: from its final task | a Flight receiver (`do_put`) counts or checksums the batches; `mode_a_totals` gives the rows the tasks report, which must equal the rows received |
 
 Spark has no unsigned type: the u64 checksum travels bit for bit as an `Int64` and is read back as
 u64 by the client; in mode `count` it is 0. In mode `rows` the result batches are coalesced to
@@ -153,6 +156,21 @@ tables of 65,536 rows (`RESULT_BATCH_ROWS`, Sail's batch size; a batch of at lea
 passes as it is): Sail does not coalesce the batches of a map function, and every table costs
 Spark Connect a message. A test receives a result of more than 100,000 rows as tables with a
 median of at least 8,192 rows.
+
+**Mode `stream`.** The transport is the one ballista-genomics uses, from genomics-interval-kernels
+(`flight_stream`, `result_stream`, feature `flight`): one `do_put` per task, Arrow IPC without
+compression, a channel of 2 batches and HTTP/2 flow control, so a task waits when the receiver
+does not keep up and the result is never held whole; a complete stream ends with the end marker
+(`app_metadata`). The batches are those the plan emits (slices of `KERNEL_BATCH_ROWS`, columns
+renamed to the normalized schema), not coalesced to 65,536 rows - as Ballista sends them, so both
+engines put the same batches on the wire. The id of a stream is the task's `TaskContext` task id
+`sail-genomics/<n>` (`n` counts the tasks of the server process) and the partition (always 0): a
+task that Sail retried would send a second stream, and the received rows would exceed the rows the
+tasks report - the client then fails the run instead of counting rows twice. The module's tokio
+runtime has as many worker threads as the server has CPUs (`available_parallelism`, which follows
+`taskset`): hyper polls the body of a `do_put` (the IPC encoder) and writes the HTTP/2 frames in
+tasks it spawns on the runtime, so with one thread the P streams would be encoded one after
+another. Sail itself carries only the P summary rows.
 
 ## Copy audit
 
@@ -177,6 +195,7 @@ described from Sail's documented behaviour and were not measured here.
 | merge: sort in the final task | a copy of the partial results | inherent to the algorithm (the seams are found in sorted order) | - |
 | module → task function → Sail | no copy into Python; the result types are exactly the declared schema, so Sail has nothing to cast (it casts only a mismatching type) | Arrow C Data Interface export | the types: yes (tests compare the output schema with the DDL); Sail's import: not measured here |
 | Sail tasks → driver → client | serialization | Sail moves the results to the driver, Spark Connect sends them as Arrow IPC over gRPC | - |
+| mode `stream`: task → client | the Arrow IPC encoding of every batch and its HTTP/2 framing (the kernels' Flight transport, as in ballista-genomics; its copies: ballista-genomics TECHNICAL.md) | the result leaves the server process | - |
 | mode A | one row per task | the result stays in the tasks | - |
 
 ## Limitations
@@ -198,8 +217,10 @@ described from Sail's documented behaviour and were not measured here.
   results instead of the k-way merge of sorted parts Ballista does.
 - **Planning in every task.** Every task creates a bio session, lists the indexed input, reads its
   footers and plans the operation's template - a cost Ballista pays once, on the scheduler.
-- **The result reaches the client through Spark Connect only.** A query contains a Python
-  function built by the PySpark client, so there is no Rust client for it.
+- **Sail's own delivery is Spark Connect.** A query contains a Python function built by the
+  PySpark client, so there is no Rust client for it. Mode `stream` bypasses Spark Connect for the
+  rows (the tasks send them over Arrow Flight, "A task" above); Sail itself still carries the
+  query and the summary rows.
 - **No backpressure in the stream.** Sail 0.7.3 takes the output of a map function as fast as
   the tasks produce it, whether or not the Spark Connect client has received it: the server holds
   every row produced and not yet delivered. Spark Connect delivered about 2.5 M rows/s to a
@@ -207,7 +228,12 @@ described from Sail's documented behaviour and were not measured here.
   `rows` the server's memory grows with the size of the result - by 180-800 MB/s at P = 1-8 on
   overlap of ex-anno with ex-rna (307 M rows), also with a plain map function without this module
   (probe of 2026-12-03). Results of that size do not fit in a few GB; result mode A is not
-  affected (one row per task).
+  affected (one row per task). This is a limit of Sail 0.7.3, not of this module: Arrow is used
+  along the whole path already; the knobs `SAIL_EXECUTION__BATCH_SIZE`,
+  `spark.sql.execution.arrow.maxRecordsPerBatch`, `spark.connect.grpc.arrow.maxBatchSize` and
+  larger result tables did not change the rate (profiling of 2026-12-03/05: the driver spends
+  about 9 s of CPU pushing 9.9 M rows; the PySpark client is not the bottleneck). Without a
+  fork of Sail the only way around it is not to send the rows through Sail: mode `stream`.
 - `spark.sql.execution.arrow.useLargeVarTypes` must stay `false` (`build_query` sets it).
 
 ## Differences from ballista-genomics

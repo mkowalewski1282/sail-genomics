@@ -14,10 +14,16 @@
 //!   where the one row `{rows, checksum}` of the task comes out).
 //!
 //! The futures run on the calling thread through `RUNTIME.block_on`: the kernel computes on the
-//! task's thread, as a Ballista task computes on its executor's slot. The runtime's single
-//! worker thread only runs what DataFusion spawns - the probe plans spawn nothing; the sort of
-//! merge's final task may sort its runs there (`SortExec` buffers them in spawned tasks) - and its
-//! blocking pool the file reads of the index build. Sail's task threads have no tokio context of
+//! task's thread, as a Ballista task computes on its executor's slot. The runtime's worker
+//! threads run what DataFusion spawns - the probe plans spawn nothing; the sort of merge's final
+//! task may sort its runs there (`SortExec` buffers them in spawned tasks) - and, in result mode
+//! stream, the Arrow Flight connections of the tasks: hyper polls the body of a `do_put` (the
+//! IPC encoder of the task's batches) and writes the HTTP/2 frames in a task it spawns on the
+//! runtime. So the runtime has as many worker threads as the server process has CPUs
+//! (`available_parallelism`, which follows the server's `taskset`), P streams are encoded and
+//! sent in parallel - as in ballista-genomics, where every executor encodes on its own CPU - and
+//! not one after another on one thread. Its blocking pool runs the file reads of the index
+//! build. Sail's task threads have no tokio context of
 //! their own, so `block_on` is allowed there; inside one (never seen) a plain executor is used.
 
 use std::fmt;
@@ -42,7 +48,7 @@ use tokio::sync::{Notify, mpsc};
 /// The runtime of the module (see the module documentation).
 pub static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+        .worker_threads(std::thread::available_parallelism().map_or(1, |n| n.get()))
         .thread_name("sail-genomics-native")
         .enable_all()
         .build()
