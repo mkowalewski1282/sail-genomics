@@ -172,6 +172,14 @@ runtime has as many worker threads as the server has CPUs (`available_parallelis
 tasks it spawns on the runtime, so with one thread the P streams would be encoded one after
 another. Sail itself carries only the P summary rows.
 
+The worker threads have a memory cost in every result mode, not only in mode `stream`: work that
+DataFusion spawns on the runtime (the reads of the index build, the sort of merge's final task)
+now runs on up to P threads, with an allocator arena each. The A/B gate of 2026-12-06 (P = 4,
+the binaries before and after the change) measured the same times and a higher peak RSS of the
+server for coverage 7-8 (1.50 -> 1.71 GiB, +14%; the other scenarios within 10%). The cost is
+accepted: one runtime for both kinds of task keeps the module simple, and mode `stream` needs
+the threads.
+
 ## Copy audit
 
 Where the data of a query is copied, from the files to the client. "No copy" means the same
