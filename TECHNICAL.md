@@ -258,6 +258,7 @@ Both engines run the same kernels from the same commit; what differs around them
 | P = 1 | one task | two partitions on one executor (the binaries need at least two) |
 | index | built in memory by the first task of the query | built once into a file and mapped by every executor (index mode `shared`) |
 | merge, phase 2 | a full sort of the partial results in the final task | a k-way merge of the sorted parts (`SortPreservingMergeExec`) |
+| threads of the work DataFusion spawns | the module's runtime: one worker thread per CPU of the server (so the final task of merge may sort on up to P CPUs; the A/B gate of 2026-12-06 saw no change at P = 4) | the executor's own runtime, one CPU per executor |
 | index build time | not reported (no log subscriber in the Sail process) | `index_build_ms` in the executor log |
 | planning | in every task | once, on the scheduler |
 
