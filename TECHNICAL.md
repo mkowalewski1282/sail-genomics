@@ -176,7 +176,8 @@ The worker threads have a memory cost in every result mode, not only in mode `st
 DataFusion spawns on the runtime (the reads of the index build, the sort of merge's final task)
 now runs on up to P threads, with an allocator arena each. The A/B gate of 2026-12-06 (P = 4,
 the binaries before and after the change) measured the same times and a higher peak RSS of the
-server for coverage 7-8 (1.50 -> 1.71 GiB, +14%; the other scenarios within 10%). The cost is
+server and the runner for coverage 7-8 (1502 -> 1711 MiB, +14%; the other scenarios within
+10%). The cost is
 accepted: one runtime for both kinds of task keeps the module simple, and mode `stream` needs
 the threads.
 
