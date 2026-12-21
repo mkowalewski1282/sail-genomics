@@ -118,7 +118,7 @@ Output (row order fixed by `orderBy`):
 ```
 
 `build_query(spark, op, left, right=None, cols=("contig", "pos_start", "pos_end"), *,
-result="rows", overlap_side="smaller", params=None, stream=None)` returns a lazy DataFrame. `op` is one of
+result="rows", overlap_side="smaller", params=None, stream=None, parquet_dir=None)` returns a lazy DataFrame. `op` is one of
 `overlap`, `nearest`, `coverage`, `merge`, `subtract` (`merge` takes one table, the others two);
 the inputs are Parquet files or directories of them, 0-based half-open intervals.
 
@@ -133,6 +133,11 @@ the inputs are Parquet files or directories of them, 0-based half-open intervals
   uses: one `do_put` per task, HTTP/2 flow control, an end marker), and returns one row
   `{rows, checksum = 0}` with the rows it sent. The rows bypass Spark Connect, which in Sail 0.7.3
   delivers about 2 million rows per second without flow control (TECHNICAL.md).
+- `result="parquet"` with `parquet_dir` (a directory every task can write to; made absolute on
+  the client): every task writes its result to its own Parquet file
+  `part-sail-genomics_<n>-0.parquet` there (the kernels' `ResultParquetExec`, the code
+  ballista-genomics writes with: snappy, row groups of 1,048,576 rows, dictionary encoding) and
+  returns one row `{rows, checksum = 0}`; merge writes one file, from its final task.
 - `params`: `strict` (default true: 0-based half-open), nearest's `k` (1), `include_overlaps`
   (true), `compute_distance` (true), coverage's `coverage` (true), merge's `min_dist` (0, must
   not be negative).

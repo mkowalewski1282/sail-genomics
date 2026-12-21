@@ -148,6 +148,7 @@ the kernels' `merge_schema` (non-nullable, the same arrays; a null is an error).
 |---|---|---|
 | `rows` | the result batches, columns renamed to the normalized schema (`normalized_columns`) | `toArrow()`, or `stream_tables(df)`: Arrow tables while the tasks compute |
 | `count`, `checksum` (mode A) | one row `{rows, checksum}` (the kernels' `ResultSinkExec`); merge: one row, from its final task | `mode_a_totals`: rows added up, checksums added modulo 2^64 |
+| `parquet` (`parquet_dir=<directory>`) | writes its result to its own file `<directory>/part-sail-genomics_<n>-0.parquet` (the kernels' `ResultParquetExec`), closes it, then one row `{rows, checksum = 0}`; merge: from its final task | `mode_a_totals` gives the rows the tasks wrote; the files hold the result in the normalized schema |
 | `stream` (`stream=(url, token)`) | sends its result batches over Arrow Flight to the client's receiver while it computes (the kernels' `ResultStreamExec`, feature `flight`), then one row `{rows, checksum = 0}` with the rows it sent; merge: from its final task | a Flight receiver (`do_put`) counts or checksums the batches; `mode_a_totals` gives the rows the tasks report, which must equal the rows received |
 
 Spark has no unsigned type: the u64 checksum travels bit for bit as an `Int64` and is read back as
@@ -171,6 +172,14 @@ runtime has as many worker threads as the server has CPUs (`available_parallelis
 `taskset`): hyper polls the body of a `do_put` (the IPC encoder) and writes the HTTP/2 frames in
 tasks it spawns on the runtime, so with one thread the P streams would be encoded one after
 another. Sail itself carries only the P summary rows.
+
+**Mode `parquet`.** The node is the one ballista-genomics puts at the top of its last stage, from
+genomics-interval-kernels (`result_parquet`): the batches the plan emits are renamed to the
+normalized schema (no copy) and encoded by the Parquet writer of arrow-rs on the task's thread,
+the file is written through `tokio::fs` (off the threads that compute) and closed before the task
+returns its summary row, so the end of the Spark Connect action is the moment every file is
+complete. The file name carries the task id (`sail-genomics/<n>` -> `sail-genomics_<n>`); an
+existing file is an error, never overwritten. Nothing of the result passes through Sail's driver.
 
 The worker threads have a memory cost in every result mode, not only in mode `stream`: work that
 DataFusion spawns on the runtime (the reads of the index build, the sort of merge's final task)
@@ -205,6 +214,7 @@ described from Sail's documented behaviour and were not measured here.
 | module → task function → Sail | no copy into Python; the result types are exactly the declared schema, so Sail has nothing to cast (it casts only a mismatching type) | Arrow C Data Interface export | the types: yes (tests compare the output schema with the DDL); Sail's import: not measured here |
 | Sail tasks → driver → client | serialization | Sail moves the results to the driver, Spark Connect sends them as Arrow IPC over gRPC | - |
 | mode `stream`: task → client | the Arrow IPC encoding of every batch and its HTTP/2 framing (the kernels' Flight transport, as in ballista-genomics; its copies: ballista-genomics TECHNICAL.md) | the result leaves the server process | - |
+| mode `parquet`: task → file | the Parquet encoding of every value (dictionary indices, plain values, snappy) into the pages of the open row group - the format change Parquet needs; the pages of at most one row group per task wait in memory until written (the kernels' `ResultParquetExec`, as in ballista-genomics) | the result goes to files, not to the client | - |
 | mode A | one row per task | the result stays in the tasks | - |
 
 ## Limitations
