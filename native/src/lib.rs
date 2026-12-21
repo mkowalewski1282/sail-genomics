@@ -135,9 +135,9 @@ enum Output {
     /// coalesced to tables of `RESULT_BATCH_ROWS` rows (a copy of the batches smaller than half
     /// of it).
     Rows(RenamedColumns, BatchCoalescer),
-    /// Result mode A and result mode stream: the row `{rows, checksum}` of the task as two
-    /// `Int64` columns (in mode stream `rows` counts the rows sent to the client's receiver and
-    /// `checksum` is 0).
+    /// Result mode A and result modes stream and parquet: the row `{rows, checksum}` of the task
+    /// as two `Int64` columns (in mode stream `rows` counts the rows sent to the client's
+    /// receiver, in mode parquet the rows written to the task's file; `checksum` is 0 in both).
     ModeA,
 }
 

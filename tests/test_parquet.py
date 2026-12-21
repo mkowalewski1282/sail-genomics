@@ -1,6 +1,6 @@
 """Result mode parquet: every task writes its part of the result to its own Parquet file (the node
 `ResultParquetExec` of genomics-interval-kernels, the same code as ballista-genomics) and returns
-one summary row `{rows, checksum = null}` to Sail."""
+one summary row `{rows, checksum = 0}` to Sail."""
 
 from __future__ import annotations
 

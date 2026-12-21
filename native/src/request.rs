@@ -25,7 +25,7 @@
 //!
 //! Result mode `parquet`: every task writes its result to its own Parquet file in `parquet_dir`
 //! (`ResultParquetExec` of genomics-interval-kernels, `result_parquet`) and returns one row
-//! `{rows, checksum = null}` to Sail.
+//! `{rows, checksum = 0}` to Sail (the kernels' null checksum, as in mode stream).
 
 use std::path::PathBuf;
 

@@ -22,7 +22,9 @@ row `{rows, checksum}` per task, the result stays in the tasks (`mode_a_totals` 
 genomics-interval-kernels, as ballista-genomics) while it computes, and returns one row
 `{rows, checksum = 0}` with the rows it sent. Mode stream bypasses Spark Connect for the result:
 Sail 0.7.3 delivers a result through its driver at about 2 million rows per second and without
-flow control (sail-genomics TECHNICAL.md).
+flow control (sail-genomics TECHNICAL.md); `parquet` - every task writes its result to its own
+Parquet file in `parquet_dir` (the kernels' `ResultParquetExec`, as ballista-genomics) and
+returns one row `{rows, checksum = 0}` with the rows it wrote.
 
 Every query gets a fresh 128-bit identifier (`query_id`), the key of its index in the server
 process."""
