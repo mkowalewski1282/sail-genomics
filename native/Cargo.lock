@@ -704,7 +704,7 @@ dependencies = [
 [[package]]
 name = "coitrees"
 version = "0.4.0"
-source = "git+https://github.com/mkowalewski1282/genomics-interval-kernels?rev=6a2db1d505dcd06101a9a9e3137c0fcecd2e7ffb#6a2db1d505dcd06101a9a9e3137c0fcecd2e7ffb"
+source = "git+https://github.com/mkowalewski1282/genomics-interval-kernels?rev=982339b1f80bcdbd31fe9c4dda612f43a4feeffc#982339b1f80bcdbd31fe9c4dda612f43a4feeffc"
 
 [[package]]
 name = "comfy-table"
@@ -921,7 +921,7 @@ dependencies = [
 [[package]]
 name = "datafusion-bio-function-ranges"
 version = "0.25.0"
-source = "git+https://github.com/mkowalewski1282/genomics-interval-kernels?rev=6a2db1d505dcd06101a9a9e3137c0fcecd2e7ffb#6a2db1d505dcd06101a9a9e3137c0fcecd2e7ffb"
+source = "git+https://github.com/mkowalewski1282/genomics-interval-kernels?rev=982339b1f80bcdbd31fe9c4dda612f43a4feeffc#982339b1f80bcdbd31fe9c4dda612f43a4feeffc"
 dependencies = [
  "ahash",
  "async-trait",
@@ -1860,7 +1860,7 @@ dependencies = [
 [[package]]
 name = "genomics-interval-kernels"
 version = "0.1.0"
-source = "git+https://github.com/mkowalewski1282/genomics-interval-kernels?rev=6a2db1d505dcd06101a9a9e3137c0fcecd2e7ffb#6a2db1d505dcd06101a9a9e3137c0fcecd2e7ffb"
+source = "git+https://github.com/mkowalewski1282/genomics-interval-kernels?rev=982339b1f80bcdbd31fe9c4dda612f43a4feeffc#982339b1f80bcdbd31fe9c4dda612f43a4feeffc"
 dependencies = [
  "ahash",
  "arrow-flight",
@@ -3455,7 +3455,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "superintervals"
 version = "0.27.0"
-source = "git+https://github.com/mkowalewski1282/genomics-interval-kernels?rev=6a2db1d505dcd06101a9a9e3137c0fcecd2e7ffb#6a2db1d505dcd06101a9a9e3137c0fcecd2e7ffb"
+source = "git+https://github.com/mkowalewski1282/genomics-interval-kernels?rev=982339b1f80bcdbd31fe9c4dda612f43a4feeffc#982339b1f80bcdbd31fe9c4dda612f43a4feeffc"
 dependencies = [
  "aligned-vec",
  "serde",
