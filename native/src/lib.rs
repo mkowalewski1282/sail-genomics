@@ -14,6 +14,7 @@ mod build_info;
 mod feed;
 mod request;
 
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +39,7 @@ use genomics_interval_kernels::flight_stream::StreamEndpoint;
 use genomics_interval_kernels::indexed_probe::index_builds_in_process;
 use genomics_interval_kernels::plan::{IndexParams, ProbeSource, plan_operation, result_schema};
 use genomics_interval_kernels::result_sink::{RenamedColumns, ResultSinkExec, normalized_columns};
+use genomics_interval_kernels::result_parquet::ResultParquetExec;
 use genomics_interval_kernels::result_stream::ResultStreamExec;
 use genomics_interval_kernels::session::{bio_session_config, read_view_types, register_source};
 use genomics_interval_kernels::two_phase_merge::{FinalMergeExec, PartialMergeExec, merge_ordering, merge_schema};
@@ -133,9 +135,9 @@ enum Output {
     /// coalesced to tables of `RESULT_BATCH_ROWS` rows (a copy of the batches smaller than half
     /// of it).
     Rows(RenamedColumns, BatchCoalescer),
-    /// Result mode A and result mode stream: the row `{rows, checksum}` of the task as two
-    /// `Int64` columns (in mode stream `rows` counts the rows sent to the client's receiver and
-    /// `checksum` is 0).
+    /// Result mode A and result modes stream and parquet: the row `{rows, checksum}` of the task
+    /// as two `Int64` columns (in mode stream `rows` counts the rows sent to the client's
+    /// receiver, in mode parquet the rows written to the task's file; `checksum` is 0 in both).
     ModeA,
 }
 
@@ -239,7 +241,14 @@ impl Task {
         };
         let state = session.state();
         let plan = plan_operation(&session, &state, &request.payload, &probe, &index).await?;
-        let (plan, output) = with_result_mode(plan, request.op, request.mode, &request.cols, request.stream.as_ref())?;
+        let (plan, output) = with_result_mode(
+            plan,
+            request.op,
+            request.mode,
+            &request.cols,
+            request.stream.as_ref(),
+            request.parquet_dir.as_deref(),
+        )?;
         Self::start(plan, probe.take_sender()?, output, &session, false)
     }
 
@@ -290,13 +299,15 @@ impl Task {
 
 /// `plan` with the result of `mode` on top: the sink of result mode A, the sender of result mode
 /// stream (`ResultStreamExec`: the batches as the plan emits them, normalized columns, not
-/// coalesced - as ballista-genomics sends them), or the normalized columns.
+/// coalesced - as ballista-genomics sends them), the file writer of result mode parquet
+/// (`ResultParquetExec`, the same as ballista-genomics), or the normalized columns.
 fn with_result_mode(
     plan: Arc<dyn ExecutionPlan>,
     op: DistOp,
     mode: ResultMode,
     cols: &Cols,
     stream: Option<&StreamEndpoint>,
+    parquet_dir: Option<&Path>,
 ) -> Result<(Arc<dyn ExecutionPlan>, Output)> {
     let columns = normalized_columns(op, cols);
     Ok(if mode.is_mode_a() {
@@ -305,6 +316,10 @@ fn with_result_mode(
         let endpoint = stream
             .ok_or_else(|| DataFusionError::Plan("result mode stream without the client's endpoint".into()))?;
         (Arc::new(ResultStreamExec::try_new(plan, op, columns, endpoint.clone())?), Output::ModeA)
+    } else if mode == ResultMode::Parquet {
+        let dir = parquet_dir
+            .ok_or_else(|| DataFusionError::Plan("result mode parquet without the parquet directory".into()))?;
+        (Arc::new(ResultParquetExec::try_new(plan, op, columns, dir.to_path_buf())?), Output::ModeA)
     } else {
         let pairs = columns.0.iter().map(|(from, to)| (from.as_str(), to.as_str()));
         let renamed = RenamedColumns::try_new(&plan.schema(), pairs)?;
@@ -391,7 +406,9 @@ struct MergePhase {
 #[pymethods]
 impl MergePhase {
     #[new]
-    #[pyo3(signature = (phase, cols, min_dist, strict, result, input_schema=None, stream=None))]
+    #[pyo3(signature = (phase, cols, min_dist, strict, result, input_schema=None, stream=None, parquet_dir=None))]
+    // The arguments are the Python constructor's (keywords of `merge_partition`), one per setting.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         phase: &str,
@@ -401,6 +418,7 @@ impl MergePhase {
         result: &str,
         input_schema: Option<PyArrowType<Schema>>,
         stream: Option<Bound<'_, PyAny>>,
+        parquet_dir: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let [c, s, e]: [String; 3] = cols
             .try_into()
@@ -413,6 +431,10 @@ impl MergePhase {
         let stream = request::stream_endpoint(mode, stream.as_ref())?;
         if stream.is_some() && phase != "final" {
             return Err(PyValueError::new_err("merge: only the final phase sends its result (stream)"));
+        }
+        let parquet_dir = request::parquet_dir(mode, parquet_dir.as_ref())?;
+        if parquet_dir.is_some() && phase != "final" {
+            return Err(PyValueError::new_err("merge: only the final phase writes its result (parquet)"));
         }
         let input_schema = input_schema.map(|s| Arc::new(s.0));
         if let Some(schema) = &input_schema {
@@ -437,7 +459,8 @@ impl MergePhase {
                 let ordering = merge_ordering(&leaf.schema());
                 let sorted = Arc::new(SortExec::new(ordering, leaf));
                 let plan = Arc::new(FinalMergeExec::try_new(sorted, cols.clone(), min_dist, strict)?);
-                let (plan, output) = with_result_mode(plan, DistOp::Merge, mode, &cols, stream.as_ref())?;
+                let (plan, output) =
+                    with_result_mode(plan, DistOp::Merge, mode, &cols, stream.as_ref(), parquet_dir.as_deref())?;
                 Task::start(plan, sender, output, &task_session(), true)
             }),
             other => return Err(PyValueError::new_err(format!("merge: phase {other:?} is not partial|final"))),

@@ -103,3 +103,19 @@ def test_task_without_batches_returns_zero_row(parquet_dirs):
     a, b = parquet_dirs
     out = list(probe_partition(iter(()), query.request("overlap", a, b, result="checksum")))
     assert [batch.to_pylist() for batch in out] == [[{"rows": 0, "checksum": 0}]]
+
+
+def test_parquet_dir_must_be_absolute(parquet_dirs, tmp_path):
+    """The tasks run in the Sail server's working directory: the module refuses a relative one."""
+    a, b = parquet_dirs
+    req = query.request("overlap", a, b, result="parquet", parquet_dir=tmp_path)
+    req["parquet_dir"] = "relative/out"
+    with pytest.raises(ValueError, match="not an absolute path"):
+        _native.output_schema(req)
+
+
+def test_merge_partial_phase_takes_no_parquet_dir(tmp_path):
+    """Only merge's final phase writes the result; the partial results go to the final task."""
+    with pytest.raises(ValueError, match="only the final phase writes"):
+        _native.MergePhase("partial", ["contig", "pos_start", "pos_end"], 0, True, "parquet", None,
+                           parquet_dir=str(tmp_path))

@@ -29,14 +29,18 @@ def probe_partition(batches: Iterator[pa.RecordBatch], request: dict) -> Iterato
 
 
 def merge_partition(batches: Iterator[pa.RecordBatch], phase: str, cols: list[str], min_dist: int,
-                    strict: bool, result: str, stream: dict | None = None) -> Iterator[pa.RecordBatch]:
+                    strict: bool, result: str, stream: dict | None = None,
+                    parquet_dir: str | None = None) -> Iterator[pa.RecordBatch]:
     """One task of a phase of merge (`partial` or `final`, `sail_genomics._native.MergePhase`);
-    `stream`: the client's receiver in result mode stream (the final phase only)."""
+    `stream`: the client's receiver in result mode stream; `parquet_dir`: the directory of the
+    result files in result mode parquet (both for the final phase only)."""
     from sail_genomics import _native
 
     # `stream` only when given: a module without result mode stream (the old binaries of an A/B
     # gate run with this package) does not take the argument.
     receiver = {} if stream is None else {"stream": stream}
+    if parquet_dir is not None:
+        receiver["parquet_dir"] = parquet_dir
     task = None
     for batch in batches:
         if task is None:
